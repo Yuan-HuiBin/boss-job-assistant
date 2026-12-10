@@ -190,7 +190,7 @@ const sections = [
             </div>
             <div class="space-y-1.5">
               <label class="text-xs font-medium text-muted-foreground">每日限额</label>
-              <input v-model.number="form.daily_apply_limit" type="number" min="1" max="50" class="w-full rounded-lg border border-input bg-background px-3 py-2.5 text-sm transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary" />
+              <input v-model.number="form.daily_apply_limit" type="number" min="1" max="100" class="w-full rounded-lg border border-input bg-background px-3 py-2.5 text-sm transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary" />
             </div>
             <div class="space-y-1.5">
               <label class="text-xs font-medium text-muted-foreground">打招呼类型</label>

@@ -80,8 +80,8 @@ def list_wechat_exchanges():
 
 
 @router.get("/api/conversations")
-def list_conversations():
-    convs = list_active_conversations()
+def list_conversations(incoming_only: bool = False):
+    convs = list_active_conversations(incoming_only=incoming_only)
     return {"conversations": convs}
 
 
@@ -91,7 +91,13 @@ def get_conversation_detail(conv_id: int):
     if not conv:
         raise HTTPException(status_code=404, detail="会话不存在")
     messages = _clean_messages_for_web(get_messages(conv_id, 100))
-    return {"conversation": conv, "messages": messages}
+    from ..services.contact_actions import ensure_action_table
+    from ..core.database import get_db
+    ensure_action_table()
+    actions = [dict(row) for row in get_db().execute(
+        "SELECT action,status,updated_at FROM contact_actions WHERE conversation_id=? ORDER BY id", (conv_id,)
+    ).fetchall()]
+    return {"conversation": conv, "messages": messages, "actions": actions}
 
 
 @router.get("/api/conversations/{conv_id}/messages")
@@ -118,10 +124,10 @@ async def sync_conversation_messages(conv_id: int):
     if not hr_name:
         raise HTTPException(status_code=400, detail="会话缺少HR姓名")
 
-    sync_lock = state.browser_sync_lock
+    sync_lock = state.chat_sync_lock
     if sync_lock is None:
         sync_lock = asyncio.Lock()
-        state.browser_sync_lock = sync_lock
+        state.chat_sync_lock = sync_lock
     if sync_lock.locked():
         return {
             "success": False,
@@ -131,7 +137,9 @@ async def sync_conversation_messages(conv_id: int):
 
     try:
         async with sync_lock:
-            opened = await asyncio.wait_for(state.automation.open_conversation_by_name(hr_name), timeout=8)
+            chat = await state.automation.get_chat_automation()
+            chat._chat_current = None
+            opened = await asyncio.wait_for(chat.open_conversation_by_name(hr_name, conv.get("hr_company", "")), timeout=8)
             if not opened:
                 return {
                     "success": False,
@@ -139,13 +147,19 @@ async def sync_conversation_messages(conv_id: int):
                     "messages": _clean_messages_for_web(get_messages(conv_id, 100)),
                 }
 
-            live_messages = await asyncio.wait_for(state.automation.read_visible_messages(), timeout=5)
+            chat._chat_current = conv
+            from ..services.chat_metadata import sync_conversation_metadata
+            conv, _ = await sync_conversation_metadata(chat, conv)
+            chat._chat_current = conv
+            if conv is None:
+                raise HTTPException(status_code=409, detail="网页当前招聘方与所选会话不一致，请稍后同步")
+            live_messages = await asyncio.wait_for(chat.read_visible_messages(), timeout=5)
             if live_messages:
-                # Python 端去重：sender + content 前 80 字符
+                # 比较完整正文，不能把开头相同、楼层/门牌不同的地址合并。
                 seen_keys = set()
                 deduped = []
                 for msg in live_messages:
-                    key = (msg.get("sender", ""), (msg.get("content") or "")[:80])
+                    key = (msg.get("sender", ""), msg.get("content") or "", msg.get("location_request_key") or "")
                     if key in seen_keys:
                         continue
                     seen_keys.add(key)
@@ -162,6 +176,7 @@ async def sync_conversation_messages(conv_id: int):
 
     return {
         "success": True,
+        "conversation": get_conversation(conv_id),
         "messages": _clean_messages_for_web(get_messages(conv_id, 100)),
     }
 
@@ -178,25 +193,30 @@ async def send_manual_message(conv_id: int, req: SendMessageRequest):
         raise HTTPException(status_code=400, detail="会话缺少HR姓名")
 
     # 获取或创建同步锁
-    sync_lock = state.browser_sync_lock
+    sync_lock = state.chat_sync_lock
     if sync_lock is None:
         sync_lock = asyncio.Lock()
-        state.browser_sync_lock = sync_lock
+        state.chat_sync_lock = sync_lock
 
     try:
         async with sync_lock:
             # 先打开对应会话
-            opened = await asyncio.wait_for(state.automation.open_conversation_by_name(hr_name), timeout=8)
+            chat = await state.automation.get_chat_automation()
+            chat._chat_current = None
+            opened = await asyncio.wait_for(chat.open_conversation_by_name(hr_name, conv.get("hr_company", "")), timeout=8)
             if not opened:
                 raise HTTPException(status_code=500, detail=f"无法在浏览器中打开 {hr_name} 的会话")
 
-            browser_ok = await asyncio.wait_for(state.automation.send_message(req.content, False), timeout=10)
+            chat._chat_current = conv
+            # 慢速输入每字约 40ms，另留定位、读取和等待回执的时间。
+            send_timeout = max(20, len(req.content) * 0.04 + 15)
+            browser_ok = await asyncio.wait_for(chat.send_message(req.content, False), timeout=send_timeout)
             if not browser_ok:
-                raise HTTPException(status_code=500, detail="浏览器发送失败，本地不会写入这条消息")
+                raise HTTPException(status_code=500, detail="浏览器未确认消息送达，请同步查看 BOSS 会话")
     except asyncio.TimeoutError:
-        raise HTTPException(status_code=504, detail="浏览器操作超时")
+        raise HTTPException(status_code=504, detail="浏览器操作超时，消息发送结果待确认，请同步查看 BOSS 会话")
 
-    add_message(conv_id, "me", req.content, ai_generated=False)
+    add_message(conv_id, "me", req.content, ai_generated=False, delivery_status="已发送")
     update_conversation_last_message(conv_id, req.content, "me")
     await ws_manager.broadcast(
         {
@@ -218,10 +238,15 @@ async def open_conversation_in_browser(conv_id: int):
     hr_name = conv.get("hr_name", "")
     if not hr_name:
         raise HTTPException(status_code=400, detail="会话缺少HR姓名")
-    success = await state.automation.open_conversation_by_name(hr_name)
+    async with state.chat_sync_lock:
+        chat = await state.automation.get_chat_automation()
+        chat._chat_current = None
+        success = await chat.open_conversation_by_name(hr_name, conv.get("hr_company", ""))
+        if success:
+            chat._chat_current = conv
     return {
         "success": success,
-        "message": f"已在浏览器中打开 {hr_name} 的会话" if success else "打开失败",
+        "message": f"已在后台打开 {hr_name} 的会话" if success else "打开失败",
     }
 
 
@@ -258,7 +283,9 @@ async def debug_dom_structure():
     if not state.automation or state.automation.page is None:
         return {"error": "浏览器未启动"}
     try:
-        info = await state.automation.page.evaluate("""() => {
+        async with state.chat_sync_lock:
+            chat = await state.automation.get_chat_automation()
+            info = await chat.page.evaluate("""() => {
             const vw = window.innerWidth;
             const chatArea = document.querySelector('[class*="chat-content"], [class*="message-list"], [class*="chat-window"], .chat-conversation');
             const items = document.querySelectorAll('li, [class*="message-item"], [class*="chat-item"], [class*="msg-item"]');

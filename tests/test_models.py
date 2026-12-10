@@ -89,6 +89,12 @@ class TestApplication:
         for aid in ids:
             assert get_application(aid) is None
 
+    def test_purge_empty_trash_releases_write_transaction(self):
+        from boss_app.models.application import purge_old_trashes
+
+        assert purge_old_trashes() == 0
+        assert not get_db().in_transaction
+
     def test_clear_and_trash(self):
         from boss_app.models.application import add_application, clear_all_applications, get_trash_count, get_trash_applications
         for i in range(3):
@@ -236,7 +242,7 @@ class TestSettings:
 
     def test_default_settings_populated(self):
         from boss_app.models.settings import get_setting
-        assert get_setting("daily_apply_limit") == "15"
+        assert get_setting("daily_apply_limit") == "100"
         assert get_setting("auto_apply_threshold") == "80"
         assert get_setting("search_keywords") != ""
 

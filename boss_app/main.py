@@ -21,6 +21,9 @@ from .routes.settings import router as settings_router
 from .routes.system import router as system_router
 from .routes.debug import router as debug_router
 from .routes.agents import router as agents_router
+from .routes.career import router as career_router
+from .routes.delivery import router as delivery_router
+from .config import DATA_DIR
 from .core.websocket import ws_manager
 from .core.scheduler import auto_scheduler
 from .core.database import get_db, init_db
@@ -35,7 +38,7 @@ from boss_app.models.application import (
 app = FastAPI(title="BOSS直聘自动化控制台", version="2.0.0")
 
 # ── API 认证 Token ──
-API_TOKEN_FILE = Path(__file__).parent.parent / ".boss_profile" / ".api_token"
+API_TOKEN_FILE = DATA_DIR / ".api_token"
 API_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
 if API_TOKEN_FILE.exists():
     API_TOKEN = API_TOKEN_FILE.read_text(encoding="utf-8").strip()
@@ -90,6 +93,8 @@ app.include_router(settings_router)
 app.include_router(system_router)
 app.include_router(debug_router)
 app.include_router(agents_router)
+app.include_router(career_router)
+app.include_router(delivery_router)
 
 # 初始化数据库
 init_db()
@@ -196,6 +201,21 @@ async def on_startup():
     print(f"\n[启动] BOSS直聘自动化控制台: http://127.0.0.1:8010")
     print(f"   API Token: {API_TOKEN[:6]}****")
     print(f"   Token 文件: {API_TOKEN_FILE}")
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    from .core.monitor import chat_monitor
+    from .agents import orchestrator
+    await chat_monitor.stop_and_wait()
+    auto_scheduler.stop()
+    await orchestrator.stop_all()
+    for task in state.background_tasks:
+        if not task.done():
+            task.cancel()
+    if state.automation:
+        await state.automation.close()
+        state.automation = None
 
 
 @app.get("/", response_class=HTMLResponse)

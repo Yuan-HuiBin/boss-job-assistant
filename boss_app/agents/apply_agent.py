@@ -4,7 +4,7 @@ import asyncio
 from .base import BaseAgent, AgentMessage
 from ..core import state
 from ..models.application import get_application, get_today_application_count
-from ..models.settings import get_setting
+from ..models.settings import get_setting, get_daily_apply_limit
 
 
 class ApplyAgent(BaseAgent):
@@ -65,10 +65,7 @@ class ApplyAgent(BaseAgent):
         candidates = msg.payload.get("candidates", [])
         if not candidates:
             return
-        try:
-            daily_limit = int(get_setting("daily_apply_limit", "15"))
-        except (ValueError, TypeError):
-            daily_limit = 15
+        daily_limit = get_daily_apply_limit()
         current = get_today_application_count()
         remaining = daily_limit - current
         if remaining <= 0:

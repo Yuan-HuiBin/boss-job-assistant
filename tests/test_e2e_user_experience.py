@@ -38,7 +38,7 @@ class TestHomepage:
         """首页HTML应注入API Token供前端JS使用。"""
         c, headers, token = client
         resp = c.get("/")
-        assert f"window.__API_TOKEN__='{token}'" in resp.text
+        assert f"window.__API_TOKEN__={json.dumps(token)}" in resp.text
 
     def test首页不缓存(self, client):
         """首页应设置no-cache避免浏览器缓存旧版本。"""
@@ -101,13 +101,20 @@ class TestSystemStatus:
         resp = c.get("/api/doctor", headers=headers)
         assert resp.status_code == 200
 
-    def test启动浏览器无浏览器时返回提示(self, client):
+    def test启动浏览器无浏览器时返回提示(self, client, monkeypatch):
+        from unittest.mock import AsyncMock
+        from boss_app.routes import system
+
+        # 本地接口回归不启动真实 Chrome，不留下未关闭的 Playwright 进程。
+        browser = AsyncMock()
+        browser.start.side_effect = RuntimeError("测试环境未安装浏览器")
+        monkeypatch.setattr(system, "BossAutomation", lambda **kwargs: browser)
         c, headers, _ = client
         resp = c.post("/api/system/start", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
-        # 没有Playwright环境时应返回失败提示
-        assert "status" in data or "message" in data
+        assert data["status"] == "error"
+        assert "测试环境未安装浏览器" in data["message"]
 
     def test停止浏览器(self, client):
         c, headers, _ = client

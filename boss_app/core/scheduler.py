@@ -7,7 +7,7 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Optional
 
-from ..models.settings import get_setting
+from ..models.settings import get_setting, get_daily_apply_limit
 from . import state
 
 
@@ -121,10 +121,7 @@ class AutoScheduler:
 
         try:
             # 检查投递上限
-            try:
-                daily_limit = int(get_setting("daily_apply_limit", "15"))
-            except (ValueError, TypeError):
-                daily_limit = 15
+            daily_limit = get_daily_apply_limit()
             current_count = get_today_application_count()
             if current_count >= daily_limit:
                 result["errors"].append("已达到今日投递上限")
@@ -143,6 +140,14 @@ class AutoScheduler:
             all_jobs = []
             for kw in [k.strip() for k in keywords.split(",") if k.strip()]:
                 async with state.browser_sync_lock:
+                    if state.search_request_lock.locked():
+                        result["errors"].append("手动搜索正在执行，本轮定时搜索已跳过")
+                        await ws_manager.broadcast({"type": "scheduler_skipped", "reason": "manual_search"})
+                        return result
+                    if not await automation.check_logged_in():
+                        result["errors"].append("请先完成 BOSS 登录")
+                        await ws_manager.broadcast({"type": "scheduler_skipped", "reason": "login_required"})
+                        return result
                     jobs = await automation.search(kw, city_code, max_pages=1)
                 all_jobs.extend(jobs)
             jobs = all_jobs

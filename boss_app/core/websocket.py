@@ -2,7 +2,7 @@
 
 提供 WebSocketManager 类，负责管理所有 WebSocket 客户端连接，
 包括接受新连接、断开连接、向所有客户端广播消息。
-当所有客户端断开后自动关闭服务器。
+控制台断开且助手浏览器关闭后，延迟关闭服务器。
 """
 
 import asyncio
@@ -10,6 +10,8 @@ import os
 from typing import List
 
 from fastapi import WebSocket
+
+from . import state
 
 MAX_WS_CLIENTS = 10
 AUTO_SHUTDOWN_DELAY = 30  # 所有客户端断开后等待秒数
@@ -55,11 +57,17 @@ class WebSocketManager:
             pass
 
     async def _delayed_shutdown(self) -> None:
-        """等待指定时间后，如果仍无客户端连接则关闭进程。"""
-        await asyncio.sleep(AUTO_SHUTDOWN_DELAY)
-        if not self.clients:
-            print(f"\n[自动关闭] 前端已断开 {AUTO_SHUTDOWN_DELAY} 秒，自动停止服务器...")
+        """控制台和助手浏览器都退出后才关闭进程。"""
+        while not self.clients:
+            await asyncio.sleep(AUTO_SHUTDOWN_DELAY)
+            if self.clients:
+                return
+            automation = state.automation
+            if state.browser_sync_lock.locked() or (automation and automation.browser_running()):
+                continue
+            print(f"\n[自动关闭] 控制台已断开且助手浏览器已关闭，自动停止服务器...")
             os._exit(0)
+            return
 
     async def broadcast(self, message: dict) -> None:
         """向所有已连接的客户端广播 JSON 消息。

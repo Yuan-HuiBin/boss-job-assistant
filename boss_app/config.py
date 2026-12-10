@@ -1,5 +1,12 @@
 """配置常量"""
 import re
+import os
+from pathlib import Path
+
+DATA_DIR = Path(os.environ.get("BOSS_DATA_DIR") or Path(__file__).resolve().parent.parent / ".boss_profile").resolve()
+
+DEFAULT_DAILY_APPLY_LIMIT = 100
+MAX_DAILY_APPLY_LIMIT = 100
 
 # BOSS直聘城市代码（按省份分组）
 CITY_MAP = {

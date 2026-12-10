@@ -14,12 +14,12 @@ import random
 import re
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import date
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import SplitResult, parse_qs, quote_plus, urlsplit
 
-from playwright.async_api import async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from ..config import CITY_MAP as CITIES
 
@@ -46,8 +46,10 @@ KEYWORDS = [
 OUTPUT_DIR = Path.home() / "AI" / "岗位日报"
 # 相对于项目根目录（从 boss_app/services/ 向上两级）
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-STATE_FILE = _PROJECT_ROOT / ".boss_profile" / "firefox_state.json"
-PROFILE_DIR = _PROJECT_ROOT / ".boss_profile" / "firefox_user_data"
+from ..config import DATA_DIR
+
+STATE_FILE = DATA_DIR / "browser_state.json"
+PROFILE_DIR = DATA_DIR / "browser_user_data"
 
 ANTI_DETECT = """
 // ── 核心：隐藏 webdriver 标记 ──
@@ -323,32 +325,377 @@ def parse_skills(text):
 # ══════════════════════════════════════
 
 
+BOSS_SECURITY_PATH = "/web/passport/zp/security.html"
+LOGIN_REDIRECT_TIMEOUT_MS = 6000
+MANUAL_BOSS_MESSAGE = "请用「打开 BOSS 官网」在普通浏览器手动操作。"
+# 只处理传给控制台的复杂值，避免调试连接展开对象导致页面退出。
+# 使用原生方法的调用代理；不修改 Function.prototype.toString、计时器或导航。
+# 登录 SDK 会读取同源 srcdoc 的 console，因此也覆盖继承站点的空白子页面。
+BOSS_CONSOLE_COMPAT_SCRIPT = """
+(() => {
+    let host = location.hostname;
+    try {
+        let owner = window;
+        while (!host && owner !== owner.parent) {
+            owner = owner.parent;
+            host = owner.location.hostname;
+        }
+    } catch (_) {
+        return;
+    }
+    if (host !== 'zhipin.com' && !host.endsWith('.zhipin.com')) return;
+    const simple = value => value !== null
+        && (typeof value === 'object' || typeof value === 'function')
+        ? '[console object]' : value;
+    for (const name of ['log', 'table']) {
+        console[name] = new Proxy(console[name], {
+            apply(target, receiver, args) {
+                return Reflect.apply(target, receiver, args.map(simple));
+            }
+        });
+    }
+})();
+"""
+SECURITY_SETTLE_SECONDS = 5
+SECURITY_LOOP_WINDOW = 25
+SECURITY_CHECK_MESSAGES = {
+    "security_check": "BOSS 正在检查登录环境，请等待验证完成和职位页面加载。",
+    "verification_required": "请在助手内的后台画面中完成 BOSS 安全验证。",
+    "verification_loop": "BOSS 搜索页反复进行安全检查，助手已停止搜索。请先用普通浏览器或 BOSS App 搜索，处理验证后再重启助手。",
+}
+
+
+class BrowserSessionError(RuntimeError):
+    """BOSS 页面未就绪，不能把其它页面的岗位当成搜索结果。"""
+
+
 class BossScraper:
     def __init__(self, headless=False):
         self.headless = headless
         self._pw = self._br = self._ctx = None
+        self._browser_process = None
+        self._viewport_sessions = {}
         self.page = None
+        self.browser_channel = ""
+        self.last_page_error = ""
+        self._login_saved = False
+        self._security_redirects = deque(maxlen=3)
+        self._security_loop_blocked = False
+        self._security_loop_task = None
 
-    async def start(self):
+    async def start(self, *, open_home=True):
         self._pw = await async_playwright().start()
-        PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-        kw = {
-            "headless": self.headless,
-            "viewport": {"width": 1280, "height": 800},
-            "locale": "zh-CN",
-            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
-        }
-        self._ctx = await self._pw.firefox.launch_persistent_context(str(PROFILE_DIR), **kw)
-        self._br = None
+        selected_browser = os.environ.get("BOSS_BROWSER", "").strip().lower()
+        if not selected_browser:
+            program_roots = [Path(os.environ.get(name, "C:/Program Files")) for name in ("PROGRAMFILES", "PROGRAMFILES(X86)")]
+            if any((root / "Google/Chrome/Application/chrome.exe").is_file() for root in program_roots):
+                selected_browser = "chrome"
+            elif any((root / "Microsoft/Edge/Application/msedge.exe").exists() for root in program_roots):
+                selected_browser = "msedge"
+            else:
+                selected_browser = "chromium"
+        if selected_browser not in {"msedge", "chrome", "chromium", "firefox"}:
+            raise ValueError("BOSS_BROWSER 请选择 msedge、chrome、chromium 或 firefox")
+        if selected_browser == "firefox" and not self.headless:
+            raise BrowserSessionError("后台有界面模式请使用 Chrome、Edge 或 Chromium；请清除或修改 BOSS_BROWSER=firefox")
+        self.browser_channel = selected_browser
+        profile = PROFILE_DIR / selected_browser
+        profile.mkdir(parents=True, exist_ok=True)
+        if not self.headless:
+            self._ctx = await self._launch_background_context(profile, selected_browser)
+        else:
+            kw = {
+                "headless": True,
+                "viewport": {"width": 1280, "height": 800},
+                "locale": "zh-CN",
+            }
+            engine = self._pw.firefox if selected_browser == "firefox" else self._pw.chromium
+            if selected_browser != "firefox":
+                kw["args"] = ["--disable-blink-features=AutomationControlled"]
+            if sys.platform == "win32" and selected_browser != "firefox":
+                kw["chromium_sandbox"] = True
+            if selected_browser in {"msedge", "chrome"}:
+                kw["channel"] = selected_browser
+            self._ctx = await engine.launch_persistent_context(str(profile), **kw)
+
+        if selected_browser != "firefox":
+            await self._ctx.add_init_script(script=BOSS_CONSOLE_COMPAT_SCRIPT)
 
         # persistent context 自动管理 cookies 和登录态，无需手动加载
 
-        await self._ctx.add_init_script(ANTI_DETECT)
-        self.page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+        self.page = self._ctx.pages[0] if self._ctx.pages else await self.new_background_page(new_window=True)
+        await self._configure_background_viewport(self.page)
         self.page.set_default_timeout(15000)
         self.page.set_default_navigation_timeout(15000)
+        self.page.on("framenavigated", self._record_security_redirect)
+        if not open_home:
+            return
+        # 有界面浏览器保持在后台，页面操作不激活窗口。
+        try:
+            await self.page.goto("https://www.zhipin.com/", wait_until="domcontentloaded", timeout=20000)
+            self._verify_boss_navigation()
+        except Exception as exc:
+            self.last_page_error = str(exc) if isinstance(exc, BrowserSessionError) else f"BOSS 页面暂未加载完成：{type(exc).__name__}"
+
+    async def _launch_background_context(self, profile, channel):
+        """正常浏览器进程先不建窗口，通过协议创建不激活的窗口。"""
+        executable = Path(self._pw.chromium.executable_path)
+        if channel in {"chrome", "msedge"}:
+            relative = "Google/Chrome/Application/chrome.exe" if channel == "chrome" else "Microsoft/Edge/Application/msedge.exe"
+            candidates = [Path(os.environ.get(name, "C:/Program Files")) / relative
+                          for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+            executable = next((path for path in candidates if path.is_file()), None)
+            if executable is None:
+                raise BrowserSessionError(f"未找到 {channel} 浏览器，请安装或修改 BOSS_BROWSER")
+        port_file = profile / "DevToolsActivePort"
+        port_file.unlink(missing_ok=True)
+        self._browser_process = await asyncio.create_subprocess_exec(
+            str(executable), f"--user-data-dir={profile.resolve()}",
+            "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
+            "--no-startup-window", "--no-first-run", "--no-default-browser-check",
+            "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows", "--disable-features=CalculateNativeWinOcclusion", "--lang=zh-CN",
+            "--disable-blink-features=AutomationControlled",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            **({"creationflags": 0x08000000} if sys.platform == "win32" else {}),
+        )
+        deadline = asyncio.get_running_loop().time() + 20
+        while asyncio.get_running_loop().time() < deadline:
+            if self._browser_process.returncode is not None:
+                raise BrowserSessionError("浏览器启动失败，登录资料目录可能正在被其他进程使用")
+            try:
+                lines = port_file.read_text(encoding="utf-8").splitlines()
+                if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith("/devtools/browser/"):
+                    endpoint = f"ws://127.0.0.1:{int(lines[0])}{lines[1]}"
+                    self._br = await self._pw.chromium.connect_over_cdp(endpoint, timeout=10000)
+                    return self._br.contexts[0]
+            except (OSError, UnicodeError):
+                pass
+            await asyncio.sleep(0.05)
+        raise BrowserSessionError("浏览器启动超时，请检查浏览器是否正常安装")
+
+    async def new_background_page(self, *, new_window=False):
+        """创建后台标签页，保持浏览器窗口和当前活动标签页不变。"""
+        if self.headless or self.browser_channel not in {"chrome", "msedge", "chromium"}:
+            return await self._ctx.new_page()
+        session = await self._br.new_browser_cdp_session() if new_window else await self._ctx.new_cdp_session(self.page)
+        try:
+            async with self._ctx.expect_page() as opened:
+                params = {"url": "about:blank", "background": True}
+                if new_window:
+                    params.update(newWindow=True)
+                await session.send("Target.createTarget", params)
+            page = await opened.value
+            await self._configure_background_viewport(page)
+            return page
+        finally:
+            await session.detach()
+
+    async def _configure_background_viewport(self, page):
+        if self.headless or self.browser_channel not in {"chrome", "msedge", "chromium"}:
+            return
+        if page in self._viewport_sessions:
+            return
+        # 只调整页面渲染尺寸；Page.set_viewport_size 会修改原生窗口尺寸。
+        session = await self._ctx.new_cdp_session(page)
+        try:
+            await session.send("Emulation.setDeviceMetricsOverride", {
+                "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False,
+                "screenWidth": 1280, "screenHeight": 800,
+            })
+        except BaseException:
+            await session.detach()
+            raise
+        # Emulation 的设置属于 CDP 会话，提前 detach 会撤销页面尺寸。
+        self._viewport_sessions[page] = session
+        page.on("close", lambda: self._viewport_sessions.pop(page, None))
+
+    @staticmethod
+    def _is_boss_url(parsed: SplitResult) -> bool:
+        host = parsed.hostname or ""
+        return parsed.scheme in {"http", "https"} and (host == "zhipin.com" or host.endswith(".zhipin.com"))
+
+    @classmethod
+    def _is_login_url(cls, url: str) -> bool:
+        parsed = urlsplit(url)
+        path = parsed.path.lower().rstrip("/") + "/"
+        return cls._is_boss_url(parsed) and path.startswith(("/web/user/", "/login/"))
+
+    def _verify_boss_navigation(self):
+        if not self._is_boss_url(urlsplit(self.page.url)):
+            self.last_page_error = "BOSS 页面已退出，助手浏览器停在空白页或其他站点。可在普通浏览器打开 BOSS 官网。"
+            raise BrowserSessionError(self.last_page_error)
+
+    def browser_running(self):
+        try:
+            return self.page is not None and not self.page.is_closed()
+        except Exception:
+            return False
+
+    @classmethod
+    def _security_url_state(cls, url):
+        parsed = urlsplit(url)
+        if not cls._is_boss_url(parsed):
+            return None
+        if parsed.path.startswith("/web/passport/zp/verify"):
+            return "verification_required"
+        if parsed.path == BOSS_SECURITY_PATH or "_security_check" in parse_qs(parsed.query, keep_blank_values=True):
+            return "security_check"
+        return None
+
+    def _record_security_redirect(self, frame):
+        # 职位页自身及验证回跳都可能带 _security_check；一次验证只能计数一次。
+        if (self.page is not None and frame is self.page.main_frame
+                and self._is_boss_url(urlsplit(frame.url))
+                and urlsplit(frame.url).path == BOSS_SECURITY_PATH):
+            self._security_redirects.append(time.monotonic())
+            if (self._security_navigation_state(frame.url) == "verification_loop"
+                    and not self._security_loop_blocked):
+                self._security_loop_blocked = True
+                self.last_page_error = SECURITY_CHECK_MESSAGES["verification_loop"]
+                self._security_loop_task = asyncio.create_task(self._stop_security_loop())
+
+    async def _stop_security_loop(self):
+        """退出网站自行重复的环境检查；不打断需要本人操作的验证页面。"""
+        page = self.page
+        if page is None or page.is_closed():
+            return
+        parsed = urlsplit(page.url)
+        if not self._is_boss_url(parsed) or self._security_url_state(page.url) == "verification_required":
+            return
+        if parsed.path not in {BOSS_SECURITY_PATH, "/web/geek/jobs", "/web/geek/job"} and not parsed.path.startswith("/job_detail/"):
+            return
+        try:
+            await page.goto("https://www.zhipin.com/", wait_until="domcontentloaded", timeout=20000)
+        except Exception:
+            # 浏览器关闭或本人切页时，不再发起第二次导航。
+            pass
+
+    def _security_navigation_state(self, url):
+        url_state = self._security_url_state(url)
+        if url_state == "verification_required":
+            return url_state
+        if self._security_loop_blocked:
+            return "verification_loop"
+        if self._security_redirects:
+            now = time.monotonic()
+            oldest, latest = self._security_redirects[0], self._security_redirects[-1]
+            if len(self._security_redirects) == self._security_redirects.maxlen and now - oldest < SECURITY_LOOP_WINDOW:
+                return "verification_loop"
+            if now - latest < SECURITY_SETTLE_SECONDS:
+                return "security_check"
+        if urlsplit(url).path == BOSS_SECURITY_PATH:
+            return url_state
+        return None
+
+    async def open_login_page(self):
+        if not self.browser_running():
+            raise BrowserSessionError("助手浏览器已关闭，请重新启动浏览器")
+        if self._is_boss_url(urlsplit(self.page.url)):
+            status = await self.session_status()
+            if status["state"] == "ready" or status["state"] in SECURITY_CHECK_MESSAGES:
+                return status["state"]
+        self._login_saved = False
+        self.last_page_error = ""
+        await self.page.goto("https://www.zhipin.com/web/user/?ka=header-login",
+                             wait_until="domcontentloaded", timeout=20000)
+        # The login document can load successfully before a client-side redirect.
+        def left_login_page(url):
+            return not self._is_login_url(url)
+
+        if not left_login_page(self.page.url):
+            try:
+                await self.page.wait_for_url(
+                    left_login_page, wait_until="domcontentloaded", timeout=LOGIN_REDIRECT_TIMEOUT_MS,
+                )
+            except PlaywrightTimeoutError:
+                pass
+
+        status = await self.session_status()
+        if status["state"] == "ready" or status["state"] in SECURITY_CHECK_MESSAGES:
+            return status["state"]
+        if self._is_boss_url(urlsplit(self.page.url)) and (
+            not left_login_page(self.page.url) or await self._login_prompt_visible()
+        ):
+            return "login_required"
+        if self.page.url == "about:blank":
+            self.last_page_error = f"BOSS 登录页已退回空白页。{MANUAL_BOSS_MESSAGE}"
+        else:
+            self.last_page_error = f"BOSS 登录页已跳转离开。{MANUAL_BOSS_MESSAGE}"
+        raise BrowserSessionError(self.last_page_error)
+
+    async def session_status(self):
+        """检查当前页面并保存新登录态，不导航、不抢占扫码页面。"""
+        result = {"browser_running": self.browser_running(), "browser": self.browser_channel,
+                  "logged_in": False, "state": "closed", "message": "浏览器未启动", "url": ""}
+        if not result["browser_running"]:
+            return result
+        url = self.page.url
+        parsed = urlsplit(url)
+        if not self._is_boss_url(parsed):
+            if url == "about:blank":
+                result["url"] = url
+                message = "助手浏览器停在空白页，可在普通浏览器打开 BOSS 官网。"
+            elif parsed.scheme == "chrome-error":
+                message = "BOSS 页面加载失败，请检查网络"
+            else:
+                message = "助手浏览器已离开 BOSS 官网"
+            result.update(state="page_error", message=self.last_page_error or message)
+            return result
+        result["url"] = parsed._replace(netloc=parsed.hostname, query="", fragment="").geturl()
+        security_state = self._security_navigation_state(url)
+        if security_state:
+            result.update(state=security_state, message=SECURITY_CHECK_MESSAGES[security_state])
+            return result
+        body = await self._body_text(2500)
+        if self.page.url != url:
+            result.update(state="loading", message="BOSS 页面正在跳转")
+        elif self._verification_prompt_visible(body):
+            result.update(state="verification_required", message=SECURITY_CHECK_MESSAGES["verification_required"])
+        elif self._is_login_url(url):
+            result.update(state="login_required", message="请在助手浏览器中扫码或使用手机号登录")
+        elif await self.is_logged_in_page() and self.page.url == url:
+            self.last_page_error = ""
+            result.update(logged_in=True, state="ready", message="BOSS 账号已登录")
+            if not self._login_saved and self._ctx:
+                try:
+                    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    await self._ctx.storage_state(path=str(STATE_FILE))
+                    self._login_saved = True
+                except Exception:
+                    result["message"] = "BOSS 账号已登录；登录状态保存失败，关闭后可能需要重新扫码"
+        elif self.page.url != url:
+            result.update(state="loading", message="BOSS 页面正在跳转")
+        elif self._security_url_state(url) == "security_check":
+            result.update(state="security_check", message=SECURITY_CHECK_MESSAGES["security_check"])
+        elif await self._login_prompt_visible():
+            result.update(state="login_required", message="请在助手浏览器中扫码或使用手机号登录")
+        elif self.last_page_error:
+            result.update(state="page_error", message=self.last_page_error)
+        elif not body.strip() or len(body.strip()) < 30 or "加载中，请稍候" in body:
+            result.update(state="loading", message="BOSS 页面加载中")
+        else:
+            result.update(state="login_required", message="尚未识别登录账号，请点击重新登录")
+        return result
 
     async def close(self):
+        if self._security_loop_task is not None and not self._security_loop_task.done():
+            self._security_loop_task.cancel()
+            await asyncio.gather(self._security_loop_task, return_exceptions=True)
+        self._security_loop_task = None
+        if self._browser_process is not None:
+            if self._br is not None:
+                try:
+                    session = await self._br.new_browser_cdp_session()
+                    await session.send("Browser.close")
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(self._browser_process.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                self._browser_process.terminate()
+                await self._browser_process.wait()
+            self._browser_process = None
         if self._ctx:
             try:
                 await self._ctx.close()
@@ -364,6 +711,8 @@ class BossScraper:
                 await self._pw.stop()
             except Exception:
                 pass
+        self.page = self._ctx = self._br = self._pw = None
+        self._viewport_sessions.clear()
 
     async def _body_text(self, limit=1500):
         try:
@@ -372,49 +721,27 @@ class BossScraper:
         except Exception:
             return ""
 
+    @staticmethod
+    def _verification_prompt_visible(body):
+        return any(text in body for text in ("安全验证", "滑动验证", "完成验证", "验证码不正确", "拖动滑块"))
+
     async def _login_prompt_visible(self):
         """判断当前页面是否真的落在登录/扫码态，避免误判普通详情页。"""
-        try:
-            url = (self.page.url or "").lower()
-        except Exception:
-            url = ""
-
-        explicit_login_paths = (
-            "/web/user/",
-            "/login/",
-            "ka=header-login",
-            "login?redirect=",
-        )
-        if any(path in url for path in explicit_login_paths):
+        if self.page is None:
+            return False
+        url = self.page.url
+        if self._is_login_url(url):
             return True
+        if not self._is_boss_url(urlsplit(url)):
+            return False
 
         body = await self._body_text(4000)
-
-        # 详情页/聊天页的已登录特征，优先级高于任意"登录"字样。
-        authenticated_indicators = (
-            "职位描述",
-            "岗位职责",
-            "任职要求",
-            "公司介绍",
-            "竞争力分析",
-            "立即沟通",
-            "立即聊",
-            "已沟通",
-            "继续沟通",
-            "聊天",
-            "消息",
-            "沟通中",
-            "发简历",
-        )
-        if any(text in body for text in authenticated_indicators):
-            return False
 
         strong_prompts = (
             "请登录",
             "扫码登录",
             "密码登录",
             "验证码登录",
-            "微信扫码",
             "登录BOSS直聘",
         )
         if not any(text in body for text in strong_prompts):
@@ -440,8 +767,6 @@ class BossScraper:
                     'input[placeholder*="手机号"]',
                     'input[placeholder*="验证码"]',
                     'input[type="password"]',
-                    '.qrcode-img',
-                    'img[class*="qrcode"]',
                     '[class*="login-panel"]',
                     '[class*="login-modal"]',
                     '[class*="sign-form"]',
@@ -461,8 +786,9 @@ class BossScraper:
             url = self.page.url
         except Exception:
             return False
-        # about:blank 视为未登录（需要先访问BOSS直聘页面）
-        if url == "about:blank":
+        if not self._is_boss_url(urlsplit(url)) or self._is_login_url(url):
+            return False
+        if self._security_navigation_state(url):
             return False
         # 检查页面标题是否包含登录相关关键词
         try:
@@ -474,53 +800,56 @@ class BossScraper:
         # 检查body是否为空（页面未加载）
         try:
             body = await self._body_text(1000)
-            if not body or len(body) < 50:
+            if not body or len(body) < 50 or self._verification_prompt_visible(body):
                 return False
         except Exception:
             pass
-        return not await self._login_prompt_visible()
+        if await self._login_prompt_visible():
+            return False
+        # 公开详情页也有“消息/立即沟通”，只接受账号入口或实际工作界面。
+        try:
+            if self._security_url_state(url) == "security_check" and not await self.page.evaluate("""() => {
+                const links = Array.from(document.querySelectorAll('a[href*="/job_detail/"]'));
+                return links.some(link => link.getClientRects().length && link.textContent.trim())
+                    || /暂无相关职位|没有找到相关职位|未找到相关职位|没有符合条件的职位/.test(document.body.innerText);
+            }"""):
+                return False
+            return bool(await self.page.evaluate("""() => {
+                const visible = el => {
+                    const rect = el.getBoundingClientRect();
+                    const style = getComputedStyle(el);
+                    return rect.width > 0 && rect.height > 0
+                        && style.display !== 'none' && style.visibility !== 'hidden';
+                };
+                const account = Array.from(document.querySelectorAll(
+                    'a[href*="/web/geek/recommend"]'
+                )).some(el => visible(el) && (el.innerText || '').trim()
+                    && !/登录|注册/.test(el.innerText));
+                const workspace = Array.from(document.querySelectorAll(
+                    '.friend-content, #chat-input, .resume-container'
+                )).some(visible);
+                return account || workspace;
+            }""")) and self.page.url == url and not self._security_navigation_state(url)
+        except Exception:
+            return False
 
     async def login(self):
-        await self.page.goto("https://www.zhipin.com/web/user/?ka=header-login")
-        await async_pause(2, 4)
-        await self.page.bring_to_front()
-        print("\n[UNLOCK] 浏览器已打开，请扫码登录")
-        last = self.page.url
-        logged_in = False
+        login_state = await self.open_login_page()
+        if login_state in SECURITY_CHECK_MESSAGES:
+            print(SECURITY_CHECK_MESSAGES[login_state])
+        elif login_state != "ready":
+            print("\n[UNLOCK] 浏览器已打开，请扫码登录")
         for i in range(600):
-            await asyncio.sleep(1)
-            try:
-                url = await self.page.evaluate("window.location.href")
-            except Exception:
-                continue
-            if (
-                any(p in url for p in ["/web/geek", "/web/geek/chat", "/job_detail"])
-                and not await self._login_prompt_visible()
-            ):
-                print("[OK] 登录成功")
-                logged_in = True
-                break
-            last = url
+            status = await self.session_status()
+            if status["logged_in"]:
+                print(status["message"])
+                return
+            if status["state"] in {"verification_loop", "page_error", "closed"}:
+                raise BrowserSessionError(status["message"])
             if i > 0 and i % 30 == 0:
                 print("  [WAIT] %ds" % i)
-        if not logged_in:
-            raise TimeoutError("扫码登录超时或未确认进入已登录页面")
-        state = await self._ctx.storage_state()
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-        print("[OK] 登录状态已保存")
-
-        # 预热：导航到聊天页验证 session 稳定性，确保 token 生效
-        try:
-            await self.page.goto("https://www.zhipin.com/web/geek/chat", wait_until="load", timeout=30000)
-            await async_pause(3, 5)
-            if not await self._login_prompt_visible():
-                print("[OK] 会话预热成功")
-            else:
-                print("[WARN] 预热时仍检测到登录提示，可能需要手动刷新页面")
-        except Exception as e:
-            print(f"[WARN] 会话预热失败: {e}")
+            await asyncio.sleep(1)
+        raise TimeoutError("扫码登录超时或未确认进入已登录页面")
 
     # ── 搜索列表页 ──
 
@@ -575,6 +904,15 @@ class BossScraper:
         print(f"  [提取] 过滤后 {len(jobs)} 个岗位")
         return jobs
 
+    def _ensure_security_check_clear(self):
+        security_state = self._security_navigation_state(self.page.url)
+        if security_state:
+            raise BrowserSessionError(SECURITY_CHECK_MESSAGES[security_state])
+
+    async def recommended_jobs(self, max_pages=3):
+        from .recommendations import read_jobs
+        return await read_jobs(self, max_pages=max_pages)
+
     async def search(self, keyword, city_code="100010000", max_pages=3):
         """搜索关键词，支持无限滚动分页加载。
 
@@ -586,14 +924,24 @@ class BossScraper:
         Returns:
             去重后的岗位列表
         """
-        url = "https://www.zhipin.com/web/geek/job?query=%s&city=%s" % (
+        url = "https://www.zhipin.com/web/geek/jobs?query=%s&city=%s" % (
             quote_plus(keyword, encoding='utf-8'),
             city_code,
         )
         for attempt in range(3):
             try:
+                self._ensure_security_check_clear()
                 await self.page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 await async_pause(3, 5)
+                self._ensure_security_check_clear()
+
+                if urlsplit(self.page.url).path.rstrip('/') not in {'/web/geek/jobs', '/web/geek/job'}:
+                    raise BrowserSessionError("搜索页未能保持打开，已停止采集。请在 Chrome 中检查登录或验证提示。")
+                actual_query = parse_qs(urlsplit(self.page.url).query)
+                if actual_query.get("city", [""])[0] != str(city_code) or actual_query.get("query", [""])[0] != keyword:
+                    raise BrowserSessionError("BOSS 搜索地区或岗位方向未同步，已停止处理，避免投递到错误地区。")
+                if not await self.is_logged_in_page():
+                    raise BrowserSessionError("搜索页尚未登录或加载未完成，请先在 Chrome 中处理。")
 
                 # 调试：检查搜索页面状态
                 try:
@@ -616,7 +964,7 @@ class BossScraper:
                     print(f"  [搜索页面] 调试失败: {e}")
 
                 # 尝试从 BOSS直聘 API 获取结构化数据（包含真实薪资）
-                api_jobs = await self._extract_jobs_from_api(keyword, city_code)
+                api_jobs = await self._extract_jobs_from_api(keyword, city_code, max_pages=max_pages)
                 if api_jobs:
                     print(f"  [API] 获取到 {len(api_jobs)} 个岗位（含薪资）")
                     return api_jobs
@@ -698,6 +1046,8 @@ class BossScraper:
                 print(f"  [搜索] {keyword}@{city_code}: 共获取 {len(all_jobs)} 条（{min(page+1, max_pages)} 页）")
                 return all_jobs
 
+            except BrowserSessionError:
+                raise
             except Exception as e:
                 if attempt < 2:
                     print(f"  [WARN] 搜索重试 ({attempt+1}/3): {e}")
@@ -1090,8 +1440,10 @@ class BossScraper:
 
     async def _fetch_detail_inner(self, url, result):
         """fetch_detail 的内部实现。"""
+        target_path = urlsplit(url).path.rstrip("/")
         for attempt in range(3):
             try:
+                self._ensure_security_check_clear()
                 # 先关闭可能的弹窗/对话框
                 try:
                     await self.page.keyboard.press("Escape")
@@ -1106,46 +1458,31 @@ class BossScraper:
                     )
                 except asyncio.TimeoutError:
                     print(f"  [WARN] 页面导航超时(20s) ({attempt+1}/3): {url}")
-                    if attempt < 2:
-                        try:
-                            await self.page.goto("about:blank", timeout=3000)
-                        except Exception:
-                            pass
-                        await asyncio.sleep(1)
-                        continue
-                    return result
+                    if attempt == 2:
+                        return result
+                    await asyncio.sleep(1)
+                    continue
                 # 等待页面内容加载
                 try:
                     await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
                 except Exception:
                     pass
-                # 验证是否真正跳转到了目标页面
-                current = self.page.url
-                if "job_detail" not in current and "job/" not in current:
-                    print(f"  [WARN] 页面未跳转到详情页，当前URL: {current}")
-                    if attempt < 2:
-                        # 尝试刷新页面恢复
-                        try:
-                            await self.page.reload(wait_until="domcontentloaded", timeout=5000)
-                        except Exception:
-                            pass
-                        await async_pause(1, 2)
-                        continue
+                self._ensure_security_check_clear()
+                current = urlsplit(self.page.url)
+                if not self._is_boss_url(current) or current.path.rstrip("/") != target_path:
+                    print("  [WARN] 已离开目标职位页，停止提取详情")
                     return result
-                print(f"  [详情] 页面加载完成: {current}")
+                print(f"  [详情] 页面加载完成: {current.path}")
                 break
+            except BrowserSessionError as exc:
+                print(f"  [WARN] 停止提取详情：{exc}")
+                return result
             except Exception as e:
                 print(f"  [WARN] 详情页异常 ({attempt+1}/3): {e}")
-                if attempt < 2:
-                    # 尝试导航到空白页重置浏览器状态
-                    try:
-                        await self.page.goto("about:blank", timeout=3000)
-                    except Exception:
-                        pass
-                    await async_pause(1, 2)
-                else:
+                if attempt == 2:
                     print(f"  [FAIL] 详情页失败: {url}")
                     return result
+                await async_pause(1, 2)
         try:
             await async_pause(0.5, 1)
             print(f"  [详情] 开始提取数据")
@@ -1429,27 +1766,27 @@ def skill_report(gap):
 async def _async_main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--login", action="store_true")
-    ap.add_argument("--headless", action="store_true", default=False)
+    ap.add_argument("--headless", action="store_true", help="显式使用无头模式；默认使用后台有界面浏览器")
     ap.add_argument("--keywords")
     ap.add_argument("--output", default=str(OUTPUT_DIR))
     ap.add_argument("--max-jobs", type=int, default=64)
     args = ap.parse_args()
 
+    if args.login:
+        print("请运行 start.bat，在助手的后台登录画面中扫码或手动验证；命令行采集复用已保存的登录态。")
+        return
+
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     keywords = [k.strip() for k in args.keywords.split(",")] if args.keywords else KEYWORDS
 
-    if not STATE_FILE.exists() and not args.login:
-        print("[WARN] 请先运行: python3 boss_firefox.py --login")
+    if not STATE_FILE.exists():
+        print("[WARN] 请先运行 start.bat，在助手的后台登录画面中完成登录。")
         sys.exit(1)
 
     sc = BossScraper(headless=args.headless)
     await sc.start()
     try:
-        if args.login:
-            await sc.login()
-            return
-
         # Phase 1: 搜索列表（关键词 × 城市）
         all_jobs = []
         seen = set()

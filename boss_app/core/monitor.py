@@ -1,17 +1,14 @@
 """聊天监控循环模块。
 
-提供 ChatMonitor 类，负责后台轮询 BOSS 直聘聊天消息并自动回复，
-包括 session 心跳保活、暂停/恢复控制等。
+提供 ChatMonitor 类，负责独立轮询 BOSS 直聘来信并处理联系方式请求，
+包括只读页面状态检查、暂停/恢复控制等。
 """
 
 import asyncio
-import random
-import sys
-from pathlib import Path
 from typing import Optional
 
-from boss_app.models.settings import get_setting
 from boss_app.core import state
+from boss_app.models.settings import get_setting
 
 
 class ChatMonitor:
@@ -20,6 +17,9 @@ class ChatMonitor:
     def __init__(self) -> None:
         self.task: Optional[asyncio.Task] = None
         self.paused: bool = False
+        self.page_status = None
+        self.message = ""
+        self.state = "idle"
 
     def start(self, automation, ws_manager) -> None:
         """启动监控后台任务。
@@ -33,13 +33,26 @@ class ChatMonitor:
         """
         if self.task is not None and not self.task.done():
             return
+        self.page_status = None
+        self.state = "starting"
+        self.message = "正在打开沟通页，等待聊天列表加载"
         self.task = asyncio.create_task(self._loop(automation, ws_manager))
+        self.task.add_done_callback(self._task_done)
+        self._record("monitor_started", automation)
 
     def stop(self) -> None:
         """停止监控后台任务。"""
         if self.task is not None and not self.task.done():
+            self.state = "stopped"
+            self.message = "沟通监控已停止"
             self.task.cancel()
         self.task = None
+
+    async def stop_and_wait(self) -> None:
+        task = self.task
+        self.stop()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
 
     def pause(self) -> None:
         """暂停监控循环（不取消任务）。"""
@@ -58,122 +71,155 @@ class ChatMonitor:
     #  内部监控循环
     # ------------------------------------------------------------------
 
+    def _record(self, event, automation=None, *, detail=""):
+        from boss_app.services.chat_page import record_event
+        record_event(event, url=getattr(getattr(automation, "page", None), "url", ""),
+                     state=self.state, detail=detail)
+
+    def _task_done(self, task):
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None and self.task is task:
+            self.state = "error"
+            self.message = f"沟通监控异常退出（{type(error).__name__}），请重新开始监控"
+            self._record("monitor_failed", detail=type(error).__name__)
+
+    def _can_automate(self) -> bool:
+        """同步不依赖自动处理开关，只有手动暂停会阻止轮询。"""
+        return not self.paused
+
+    async def _heartbeat(self, automation) -> Optional[bool]:
+        """持锁读取登录态；暂不可操作浏览器时返回 None。"""
+        if not self._can_automate() or state.chat_sync_lock.locked():
+            return None
+        async with state.chat_sync_lock:
+            if not self._can_automate():
+                return None
+            if hasattr(automation, "chat_page_status"):
+                self.page_status = await automation.chat_page_status()
+                self.state = self.page_status["state"]
+                self.message = self.page_status["message"]
+                return self.page_status["state"] == "ready"
+            return await automation.heartbeat()
+
     async def _loop(self, automation, ws_manager) -> None:
-        """后台轮询聊天消息 + 自动回复。带 session 心跳保活。"""
-        await asyncio.sleep(3)  # 启动后简短等待
-
-        if automation:
-            print("[监控] 后台监控任务已启动")
-            await automation.keep_alive()
-
-        # 验证 AI 回复系统
-        try:
-            from llm_client import _load_ai_config
-
-            cfg = _load_ai_config()
-            if cfg["api_key"] and len(cfg["api_key"]) > 10:
-                print(f"[监控] AI API 已配置（{cfg['model']}），自动回复就绪")
-            else:
-                print("[监控] [WARN] AI API Key 未配置，请在前端设置页配置")
-        except Exception as e:
-            print(f"[监控] [WARN] AI 回复系统加载失败: {e}")
-
-        # 首次立即跑一轮监控，不等延迟
-        if automation:
-            print("[监控] 执行首次会话扫描...")
-            try:
-                result = await automation.run_chat_monitor_cycle()
-                has_new = result.get("new_messages", 0) > 0 or result.get("new_conversations")
-                if has_new:
-                    await ws_manager.broadcast({"type": "new_messages", "summary": result})
-                if result.get("replies_sent", 0) > 0:
-                    await ws_manager.broadcast({"type": "auto_reply_sent", "summary": result})
-            except Exception as e:
-                print(f"  [监控] 首次扫描异常: {e}")
-
+        """独立后台任务同步来信，只读取当前页判断是否就绪。"""
         _heartbeat_count = 0
         _heartbeat_misses = 0
-        while True:
-            try:
-                min_delay = int(get_setting("min_reply_delay_sec", "15"))
-                max_delay = int(get_setting("max_reply_delay_sec", "20"))
-                lo, hi = min(min_delay, max_delay), max(min_delay, max_delay)
-                delay = random.randint(lo, hi)
-                await asyncio.sleep(delay)
+        _had_login = False
+        _safety_warned = False
+        try:
+            await asyncio.sleep(3)  # 启动后简短等待，不主动导航或扫描
+            print("[监控] 后台监控任务已启动")
 
-                if self.paused:
-                    continue
+            while True:
+                try:
+                    delay = max(1, int(get_setting("chat_monitor_poll_sec", "2")))
+                    await asyncio.sleep(delay)
 
-                if not automation:
-                    continue
+                    if not automation or not self._can_automate():
+                        continue
+                    page = getattr(automation, "page", None)
+                    if page is not None and page.is_closed():
+                        self.state = "closed"
+                        self.message = "沟通标签页已关闭，请重新开始监控"
+                        await ws_manager.broadcast({"type": "error", "message": self.message})
+                        break
 
-                # 每轮轻量检查登录态（不导航，不触发BOSS反爬）
-                _heartbeat_count += 1
-                alive = await automation.heartbeat()
-                if not alive:
-                    await asyncio.sleep(5)
-                    alive = await automation.heartbeat()
+                    # 登录探测同样读取浏览器，必须持锁；重试等待期间释放锁。
+                    alive = await self._heartbeat(automation)
+                    if alive is False:
+                        await asyncio.sleep(5)
+                        alive = await self._heartbeat(automation)
+                    if alive is None or not self._can_automate():
+                        continue
 
-                if not alive:
-                    _heartbeat_misses += 1
-                else:
+                    if not alive:
+                        if self.page_status and self.page_status["state"] != "login_required":
+                            continue  # 加载、网络、验证状态保留原页等候，不误报登录过期。
+                        if _had_login:
+                            _heartbeat_misses += 1
+                            if _heartbeat_misses >= 2:
+                                await ws_manager.broadcast(
+                                    {
+                                        "type": "session_expired",
+                                        "message": "BOSS直聘登录已过期，请在设置中点击「打开助手登录页」",
+                                    }
+                                )
+                                # 同一次掉线只提示一次，继续等待手动登录。
+                                _had_login = False
+                        continue
+
+                    _had_login = True
                     _heartbeat_misses = 0
 
-                if _heartbeat_misses >= 2:
-                    await ws_manager.broadcast(
-                        {
-                            "type": "session_expired",
-                            "message": "BOSS直聘登录已过期，请点击设置Tab的「重新扫码登录」",
-                        }
-                    )
-                    break
+                    # 只与手动沟通互斥，不等待搜索或投递。
+                    if state.chat_sync_lock.locked():
+                        continue
+                    async with state.chat_sync_lock:
+                        if not self._can_automate():
+                            continue
 
-                # 每5轮轻量保活，避免 BOSS session 超时
-                if _heartbeat_count % 5 == 0:
-                    if not state.browser_sync_lock.locked():
-                        async with state.browser_sync_lock:
-                            await automation.keep_alive()
+                        _heartbeat_count += 1
+                        # 每五轮额外读取一次就绪状态，不导航或模拟页面活动。
+                        if _heartbeat_count % 5 == 0:
+                            if not await automation.keep_alive():
+                                continue
+                            if not self._can_automate():
+                                continue
 
-                if get_setting("auto_reply_enabled", "false") != "true":
-                    continue
+                        result = await automation.run_chat_monitor_cycle()
+                        safety_ok = await automation.check_page_safety() if self._can_automate() else True
 
-                # 获取浏览器锁，避免与搜索/投递等操作冲突
-                if state.browser_sync_lock.locked():
-                    continue
-                async with state.browser_sync_lock:
-                    result = await automation.run_chat_monitor_cycle()
+                    if result.get("conversation_ids") or result.get("checked"):
+                        self._record("monitor_cycle", automation, detail=f"checked={result.get('checked', 0)} new={result.get('new_messages', 0)}")
 
                     has_new = result.get("new_messages", 0) > 0 or result.get("new_conversations")
                     if has_new:
                         await ws_manager.broadcast({"type": "new_messages", "summary": result})
+                    if result.get("conversation_ids") or result.get("actions"):
+                        await ws_manager.broadcast({"type": "chat_updated", "summary": result})
                     if result.get("replies_sent", 0) > 0:
                         await ws_manager.broadcast({"type": "auto_reply_sent", "summary": result})
                     if result.get("wechat_exchanged"):
                         await ws_manager.broadcast({"type": "wechat_exchanged"})
 
-                    safety_ok = await automation.check_page_safety()
-                if not safety_ok:
+                    if not safety_ok:
+                        if hasattr(automation, "chat_page_status"):
+                            self.page_status = await automation.chat_page_status()
+                            self.state = self.page_status["state"]
+                            self.message = self.page_status["message"]
+                        else:
+                            self.state = "waiting"
+                            self.message = "页面暂不可操作，保留监控等待恢复；请检查浏览器提示"
+                        if not _safety_warned:
+                            await ws_manager.broadcast({"type": "safety_warning", "message": self.message})
+                            self._record("monitor_waiting", automation)
+                        _safety_warned = True
+                        continue
+                    _safety_warned = False
+
+                except Exception as e:
+                    self.state = "retrying"
+                    self.message = f"沟通读取暂时失败（{type(e).__name__}），监控稍后重试"
+                    self._record("monitor_retry", automation, detail=type(e).__name__)
                     await ws_manager.broadcast(
                         {
-                            "type": "safety_warning",
-                            "message": "检测到页面异常(验证码/登录失效/账号限制)，已暂停自动操作。请手动检查浏览器。",
+                            "type": "error",
+                            "message": self.message,
                         }
                     )
-                    break
+                    await asyncio.sleep(5)
 
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                await ws_manager.broadcast(
-                    {
-                        "type": "error",
-                        "message": f"监控循环异常: {e}",
-                    }
-                )
-                await asyncio.sleep(60)
-
-        # 循环退出后通知前端
-        await ws_manager.broadcast({"type": "monitor_stopped", "reason": "loop_exited"})
+        except asyncio.CancelledError:
+            if self.state != "stopped":
+                self.state = "interrupted"
+                self.message = "沟通监控被中断，请重新开始监控"
+        finally:
+            # 启动等待、心跳重试或扫描中取消时，也统一通知前端。
+            self._record("monitor_stopped", automation)
+            await ws_manager.broadcast({"type": "monitor_stopped", "reason": self.state, "message": self.message})
 
 
 chat_monitor = ChatMonitor()

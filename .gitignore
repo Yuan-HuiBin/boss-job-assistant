@@ -6,6 +6,20 @@ __pycache__/
 *.db-wal
 .env
 **/.env
+.env.*
+!.env.example
+!.env.sample
+.api_token
+*.sqlite
+*.sqlite3
+*.db-journal
 .DS_Store
 reports/
 .claude/
+.venv/
+.pytest_cache/
+test-results/
+
+# Windows desktop build output
+/build/
+/dist/

@@ -2,7 +2,7 @@
 
 支持的输入：
 - PDF: pdfplumber（首选，提取更准确）
-- Word: 暂不实现，可后续扩展
+- Word: 提取 DOCX 中的段落文本
 - 纯文本: 直接返回
 
 提取流程：
@@ -34,6 +34,17 @@ def extract_text_from_bytes(content: bytes, filename: str = "") -> str:
 
     if suffix == ".pdf":
         return extract_text_from_pdf(BytesIO(content))
+
+    if suffix == ".docx":
+        from zipfile import ZipFile
+        from xml.etree import ElementTree as ET
+        with ZipFile(BytesIO(content)) as archive:
+            entry = archive.getinfo("word/document.xml")
+            if entry.file_size > 10 * 1024 * 1024:
+                raise ValueError("Word简历正文过大")
+            tree = ET.fromstring(archive.read(entry))
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        return "\n".join("".join(p.itertext()) for p in tree.findall(".//w:p", ns))
 
     # 纯文本 / 未知格式：尝试解码
     for encoding in ("utf-8", "gbk", "gb2312", "latin-1"):
@@ -201,6 +212,9 @@ def parse_resume_file(content: bytes, filename: str = "") -> dict:
     text = extract_text_from_bytes(content, filename)
     cleaned = clean_resume_text(text)
     summary = summarize_resume(text)
+    # 非技术职业也保留完整的经历语境，避免空摘要导致上传失败。
+    if len(summary) < 40:
+        summary = cleaned[:6000]
     return {
         "filename": filename,
         "text_length": len(text),

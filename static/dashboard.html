@@ -783,6 +783,8 @@ select:focus-visible {
 </style>
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
 <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
+<link rel="stylesheet" href="/static/career.css">
+<script defer src="/static/career.js"></script>
 </head>
 <body x-data x-init="$store.app.init()">
 
@@ -800,6 +802,7 @@ select:focus-visible {
       <div>AI 驱动 · 自动化求职</div>
     </div>
     <nav class="sidebar-nav" id="sideNav" aria-label="主导航">
+      <a data-tab="career"><span class="icon"><i data-lucide="compass"></i></span><span>智能求职</span></a>
       <a class="active" data-tab="search" :class="{ 'active': $store.app.activeTab === 'search' }" @click="$store.app.switchTab('search')"><span class="icon"><i data-lucide="search"></i></span><span>岗位搜索</span></a>
       <a data-tab="applications" :class="{ 'active': $store.app.activeTab === 'applications' }" @click="$store.app.switchTab('applications')"><span class="icon"><i data-lucide="file-text"></i></span><span>投递记录</span></a>
       <a data-tab="chat" :class="{ 'active': $store.app.activeTab === 'chat' }" @click="$store.app.switchTab('chat')"><span class="icon"><i data-lucide="message-square"></i></span><span>聊天</span><span id="chatBadge" class="nav-badge" style="display:none;"></span></a>
@@ -809,7 +812,7 @@ select:focus-visible {
       <a data-tab="settings" :class="{ 'active': $store.app.activeTab === 'settings' }" @click="$store.app.switchTab('settings')"><span class="icon"><i data-lucide="settings"></i></span><span>设置</span></a>
     </nav>
     <div class="sidebar-status">
-      <div class="row"><span class="dot off" id="browserDot"></span><span>浏览器 <span id="browserStatus">未启动</span></span></div>
+      <div class="row"><span class="dot off" id="browserDot"></span><span>助手浏览器 <span id="browserStatus">未启动</span></span></div>
       <div class="row"><span class="dot off" id="monitorDot"></span><span>监控 <span id="monitorStatus">未启动</span></span></div>
       <div class="row" style="margin-top:4px;">
         <button class="btn btn-xs" id="btnAutoApply" onclick="toggleAutoApply()" style="width:100%;justify-content:center;font-size:11px;">自动投递: 关</button>
@@ -825,13 +828,60 @@ select:focus-visible {
   <main class="main" id="main-content">
     <div class="main-header">
       <h2 id="pageTitle" x-text="$store.app.pageTitle">岗位搜索</h2>
-      <div style="display:flex;gap:6px;">
-        <button class="btn btn-success" id="btnStart" onclick="startSystem()" aria-label="启动浏览器"><i data-lucide="play" style="width:14px;height:14px;"></i> 启动浏览器</button>
-        <button class="btn btn-danger" id="btnStop" onclick="stopSystem()" disabled aria-label="停止浏览器"><i data-lucide="square" style="width:14px;height:14px;"></i> 停止</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <a class="btn btn-primary" id="btnOpenBoss" href="https://www.zhipin.com/" target="_blank" rel="noopener noreferrer"><i data-lucide="external-link" style="width:14px;height:14px;"></i> 打开 BOSS 官网</a>
+        <button class="btn btn-secondary" id="btnStart" onclick="startSystem()"><i data-lucide="play" style="width:14px;height:14px;"></i> 启动助手</button>
+        <button class="btn btn-danger" id="btnStop" onclick="stopSystem()" disabled><i data-lucide="square" style="width:14px;height:14px;"></i> 停止助手</button>
       </div>
     </div>
 
     <!-- Tab 1: Search -->
+    <div class="tab" id="tab-career">
+      <div class="career-intro">
+        <div><h2>从你的经历，找到合适的岗位</h2><p>先读简历，再选方向。推荐理由和简历依据一起呈现，投递节奏由你决定。</p></div>
+        <button class="btn btn-secondary" onclick="switchTab('settings')">配置模型</button>
+      </div>
+      <div class="career-workspace">
+        <section class="section career-source">
+          <h3><span class="career-step">01</span> 简历与求职偏好</h3>
+          <p class="career-note" id="careerResumeStatus">正在读取简历状态…</p>
+          <div class="career-tools"><input id="careerResumeFile" type="file" accept=".pdf,.docx,.txt,.md" aria-label="选择简历文件"><button id="careerUpload" class="btn btn-secondary">读取简历</button></div>
+          <label class="career-field">或粘贴简历正文<textarea id="careerResumeText" rows="7" maxlength="30000" placeholder="工作经历、项目、技能、教育背景…"></textarea></label>
+          <label class="career-field">求职偏好<textarea id="careerPreferences" rows="3" maxlength="4000" placeholder="例如：希望留在杭州，不接受驻场，可以考虑转岗；未确定的条件可以留空。"></textarea></label>
+          <div class="career-tools"><button id="careerAnalyze" class="btn btn-primary">分析适合的岗位</button><button id="careerModelTest" class="btn btn-secondary">测试模型连接</button></div>
+          <p class="career-note">分析时会将简历发送给你配置的模型服务。扫描版 PDF 请先转成可复制的文字。</p>
+        </section>
+        <section class="section career-plan">
+          <h3><span class="career-step">03</span> 调整并保存求职方案</h3>
+          <label class="career-field">岗位关键词 · 可手动填写<textarea id="careerKeywords" rows="4" placeholder="每行一个岗位，例如：数据分析师"></textarea></label>
+          <div class="career-pair">
+            <label class="career-field">城市<select id="careerCity"><option>全国</option></select></label>
+            <label class="career-field">投递方式<select id="careerMode"><option value="review">逐条查看并投递</option><option value="auto">按匹配分数自动投递</option></select></label>
+          </div>
+          <div class="career-pair">
+            <label class="career-field">最低综合分<input id="careerMinScore" type="number" min="0" max="100" value="70"></label>
+            <label class="career-field">每日投递上限<input id="careerDailyLimit" type="number" min="1" max="100" value="100"></label>
+          </div>
+          <div class="career-flags">
+            <label><input id="careerAutoReply" type="checkbox"><span>自动回复招聘方<small>关闭时仍可生成草稿，编辑后再发送。</small></span></label>
+            <label><input id="careerSendResume" type="checkbox"><span>招聘方索要时发送附件简历</span></label>
+            <label><input id="careerWechat" type="checkbox"><span>招聘方提出时发起微信交换</span></label>
+            <label><input id="careerPhone" type="checkbox"><span>招聘方提出时发起电话交换</span></label>
+          </div>
+          <label class="career-field">BOSS 账号中的附件简历文件名<input id="careerBossResumeName" placeholder="多份简历时填写完整文件名，如：产品经理简历.pdf"></label>
+          <p class="career-note">附件简历请先在 BOSS 账号上传。交换联系方式需要对方同意，提交请求后可在聊天页核查。</p>
+          <button id="careerSave" class="btn btn-primary">保存求职方案</button>
+          <button class="btn btn-secondary" onclick="switchTab('search')">进入岗位搜索</button>
+          <div id="careerMessage" role="status" aria-live="polite"></div>
+        </section>
+        <section class="section career-results">
+          <h3><span class="career-step">02</span> 模型推荐的岗位方向</h3>
+          <div id="careerRecommendations" class="career-note">提供简历后开始分析，也可以直接手动填写岗位关键词。</div>
+          <button id="careerUse" class="btn btn-secondary">采用勾选的搜索词</button>
+        </section>
+      </div>
+    </div>
+
     <div class="tab active" id="tab-search">
       <div class="search-bar">
         <input type="text" id="searchKeyword" placeholder="关键词（从设置加载）" value="">
@@ -860,7 +910,7 @@ select:focus-visible {
         <div class="stat-card"><div class="num" id="statToday">0</div><div class="lbl">今日投递</div></div>
         <div class="stat-card"><div class="num" id="statPending">0</div><div class="lbl">待投递</div></div>
         <div class="stat-card"><div class="num" id="statReplied">0</div><div class="lbl">HR已回复</div></div>
-        <div class="stat-card"><div class="num" id="statLimit">15</div><div class="lbl">每日上限</div></div>
+        <div class="stat-card"><div class="num" id="statLimit">100</div><div class="lbl">每日上限</div></div>
       </div>
       <div class="section" id="trendSection">
         <div class="flex items-center gap-sm mb-2">
@@ -946,6 +996,10 @@ select:focus-visible {
               <button class="btn btn-xs btn-secondary" onclick="insertTemplate('interest')">表达兴趣</button>
               <button class="btn btn-xs btn-secondary" onclick="insertTemplate('wechat')">要微信</button>
               <button class="btn btn-xs btn-secondary" onclick="insertTemplate('thanks')">感谢</button>
+              <button class="btn btn-xs btn-secondary" onclick="careerDraft()">生成回复草稿</button>
+              <button class="btn btn-xs btn-secondary" onclick="careerAction('resume')">发送附件简历</button>
+              <button class="btn btn-xs btn-secondary" onclick="careerAction('wechat')">换微信</button>
+              <button class="btn btn-xs btn-secondary" onclick="careerAction('phone')">换电话</button>
             </div>
             <div class="input-wrapper">
               <textarea id="chatInput" placeholder="输入消息... (Enter发送，Shift+Enter换行)" rows="1" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendManualMessage();}"></textarea>
@@ -976,7 +1030,7 @@ select:focus-visible {
           <div class="section">
             <h3>简历文本</h3>
             <div style="display:flex;gap:8px;margin-bottom:8px;">
-              <input type="file" id="resumeOptFile" accept=".pdf,.txt,.md" style="flex:1;font-size:12px;">
+              <input type="file" id="resumeOptFile" accept=".pdf,.docx,.txt,.md" style="flex:1;font-size:12px;">
               <button class="btn btn-sm btn-primary" onclick="resumeUploadAndParse()">上传解析</button>
             </div>
             <textarea id="resumeOptText" placeholder="粘贴简历文本，或上传文件自动解析..." rows="12" style="width:100%;font-size:13px;line-height:1.6;resize:vertical;"></textarea>
@@ -1066,7 +1120,7 @@ select:focus-visible {
         </div>
       </div>
       <div class="section"><h3>频率限制</h3>
-        <div class="setting-row"><label>每日投递上限</label><input type="number" id="setDailyLimit" value="15" min="1" max="30"></div>
+        <div class="setting-row"><label>每日投递上限</label><input type="number" id="setDailyLimit" value="100" min="1" max="100"></div>
         <div class="setting-row"><label>回复间隔(秒)</label><div style="display:flex;gap:6px;flex:1;align-items:center;"><input type="number" id="setMinDelay" value="30" min="10" max="300" style="flex:1;"><span style="color:var(--text-3);">—</span><input type="number" id="setMaxDelay" value="120" min="20" max="600" style="flex:1;"></div></div>
       </div>
       <div class="section"><h3>岗位匹配条件</h3>
@@ -1078,7 +1132,7 @@ select:focus-visible {
         <div class="setting-row"><label>微信号</label><input type="text" id="setWechat" placeholder="AI会引导HR添加"></div>
         <div class="setting-row"><label>简历摘要</label><textarea id="setResume" placeholder="技能、项目经验...（上传PDF自动填充，或手动输入）" rows="4"></textarea></div>
         <div class="setting-row"><label>完整简历</label><textarea id="setResumeFull" placeholder="上传PDF后自动显示完整内容" rows="10" style="min-height:120px;display:none;font-size:12px;line-height:1.5;"></textarea><div id="resumeFullToggle" style="display:flex;gap:6px;align-items:center;"><button class="btn btn-sm btn-secondary" onclick="toggleResumeFull()">查看完整简历</button><span id="resumeFullInfo" style="font-size:11px;color:var(--text-3);"></span></div></div>
-        <div class="setting-row"><label>上传简历</label><div style="display:flex;gap:6px;flex:1;align-items:center;"><input type="file" id="resumeFile" accept=".pdf,.txt,.md" style="flex:1;font-size:12px;"><button class="btn btn-sm btn-primary" onclick="uploadResume()">上传解析</button><span id="resumeUploadStatus" style="font-size:11px;color:var(--text-3);"></span></div></div>
+        <div class="setting-row"><label>上传简历</label><div style="display:flex;gap:6px;flex:1;align-items:center;"><input type="file" id="resumeFile" accept=".pdf,.docx,.txt,.md" style="flex:1;font-size:12px;"><button class="btn btn-sm btn-primary" onclick="uploadResume()">上传解析</button><span id="resumeUploadStatus" style="font-size:11px;color:var(--text-3);"></span></div></div>
       </div>
       <div class="section"><h3>搜索关键词</h3>
         <div class="setting-row"><label>关键词</label><textarea id="setSearchKeywords" rows="5" placeholder="AI Agent&#10;大模型开发&#10;AI产品经理&#10;RAG开发" style="min-height:64px;"></textarea></div>
@@ -1119,10 +1173,14 @@ select:focus-visible {
       <div class="section"><h3>系统控制</h3>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-primary" onclick="saveSettings()">保存设置</button>
-          <button class="btn btn-sm btn-secondary" id="btnRelogin" onclick="doRelogin()">重新扫码登录</button>
-          <button class="btn btn-sm btn-secondary" onclick="manualHeartbeat()">心跳保活</button>
+          <button class="btn btn-sm btn-secondary" id="btnRelogin" onclick="doRelogin()">打开助手登录页</button>
+          <button class="btn btn-sm btn-secondary" onclick="checkLoginStatus()">检查助手登录状态</button>
           <button class="btn btn-sm btn-secondary" onclick="runDoctor()">系统诊断</button>
           <span id="sessionStatus" style="font-size:10px;color:var(--text-3);line-height:26px;" aria-live="polite"></span>
+        </div>
+        <div id="manualBossLogin" hidden style="font-size:12px;color:var(--text-3);margin-top:8px;">
+          <a href="https://www.zhipin.com/" target="_blank" rel="noopener noreferrer">在普通浏览器打开 BOSS 官网</a>
+          <span>可在官网手动登录，该会话用于官网操作。</span>
         </div>
         <div id="doctorResult" style="font-size:12px;margin-top:8px;display:none;padding:8px 12px;border-radius:var(--radius);border:1px solid var(--border);" aria-live="polite"></div>
         <div style="font-size:11px;color:var(--text-3);margin-top:8px;">保存设置后立即生效，无需重启服务</div>
@@ -1167,6 +1225,7 @@ document.addEventListener('alpine:init', () => {
 
     get pageTitle() {
       const titles = {
+        career: '智能求职',
         search: '岗位搜索',
         applications: '投递记录',
         chat: '聊天',
@@ -1211,7 +1270,7 @@ function switchTab(tab){
   activeTab=tab;
   document.querySelectorAll('#sideNav a').forEach(a=>a.classList.toggle('active',a.dataset.tab===tab));
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.id==='tab-'+tab));
-  document.getElementById('pageTitle').textContent={search:'岗位搜索',applications:'投递记录',chat:'聊天',wechat:'微信记录',resume:'简历优化',agents:'Agent配置',settings:'设置'}[tab]||'';
+  document.getElementById('pageTitle').textContent={career:'智能求职',search:'岗位搜索',applications:'投递记录',chat:'聊天',wechat:'微信记录',resume:'简历优化',agents:'Agent配置',settings:'设置'}[tab]||'';
   if(tab==='applications')loadApplications();
   if(tab==='chat')loadConversations();
   if(tab==='wechat'){loadWechatExchanges();startWechatAutoRefresh();}else{stopWechatAutoRefresh();}
@@ -1331,10 +1390,34 @@ function updateStatusUI(s){
   document.getElementById('monitorStatus').textContent=s.monitor_running?(s.monitor_paused?'已暂停':'运行中'):'未启动';
 }
 
-function startSystem(){document.getElementById('btnStart').disabled=true;safeFetch('/api/system/start',{method:'POST'}).then(d=>{if(d.status==='started')refreshStatus();else{showToast('启动失败: '+(d.message||'未知'),'error');document.getElementById('btnStart').disabled=false;}}).catch(e=>{showToast('启动失败: '+e.message,'error');document.getElementById('btnStart').disabled=false;});}
+function startSystem(){document.getElementById('btnStart').disabled=true;safeFetch('/api/system/start',{method:'POST'}).then(d=>{if(d.status==='started'||d.status==='already_started'){refreshStatus();pollBrowserSession();}else{showToast('启动失败: '+(d.message||'未知'),'error');document.getElementById('btnStart').disabled=false;}}).catch(e=>{showToast('启动失败: '+e.message,'error');document.getElementById('btnStart').disabled=false;});}
 function stopSystem(){fetch('/api/system/stop',{method:'POST'}).then(()=>refreshStatus()).catch(()=>showToast('停止失败','error'));}
-function doRelogin(){showModal({title:'重新登录',content:'浏览器将打开BOSS登录页，确定继续？',confirmText:'确定',onConfirm:function(){let b=document.getElementById('btnRelogin');b.disabled=true;b.textContent='等待扫码...';document.getElementById('sessionStatus').textContent='请扫码登录';fetch('/api/system/relogin',{method:'POST'}).then(r=>r.json()).then(d=>{b.disabled=false;b.textContent='重新扫码登录';document.getElementById('sessionStatus').textContent=d.status==='ok'?'登录态正常':(d.message||'失败');}).catch(()=>{b.disabled=false;b.textContent='重新扫码登录';});}});}
-function manualHeartbeat(){document.getElementById('sessionStatus').textContent='检测中...';fetch('/api/system/heartbeat',{method:'POST'}).then(r=>r.json()).then(d=>{document.getElementById('sessionStatus').textContent=d.alive?'登录态正常':'已过期';}).catch(()=>{document.getElementById('sessionStatus').textContent='检测失败';});}
+function showBossSession(message, offerManualLogin = false){
+  document.getElementById('sessionStatus').textContent=message||'';
+  document.getElementById('manualBossLogin').hidden=!offerManualLogin;
+}
+async function doRelogin(){
+  const button=document.getElementById('btnRelogin');button.disabled=true;
+  showBossSession('正在打开登录页...');
+  try{
+    const data=await safeFetch('/api/system/relogin',{method:'POST'});
+    showBossSession(data.message,['error','verification_loop'].includes(data.status));
+    if(data.status==='error')throw new Error(data.message||'登录页打开失败');
+    refreshStatus();pollBrowserSession();
+  }catch(error){showToast(error.message,'error');}
+  finally{button.disabled=false;}
+}
+let _sessionPollTimer=null;
+async function pollBrowserSession(){
+  clearTimeout(_sessionPollTimer);
+  try{
+    const data=await safeFetch('/api/system/session');
+    if(data.state!=='busy')showBossSession(data.message,['page_error','verification_loop'].includes(data.state));
+    if(data.browser_running)_sessionPollTimer=setTimeout(pollBrowserSession,data.logged_in?10000:3000);
+  }catch(error){document.getElementById('sessionStatus').textContent='登录状态检查失败，正在重试';_sessionPollTimer=setTimeout(pollBrowserSession,5000);}
+}
+setTimeout(pollBrowserSession,1000);
+function checkLoginStatus(){showBossSession('正在检查登录状态...');pollBrowserSession();}
 function runDoctor(){
   let el=document.getElementById('doctorResult');el.style.display='block';el.innerHTML='<div class="spinner"></div> 诊断中...';el.style.borderColor='var(--border)';
   fetch('/api/doctor').then(r=>r.json()).then(d=>{
@@ -1358,7 +1441,7 @@ function doSearch(){
     if(d.detail){
       let msg=esc(d.detail);
       if(d.detail.includes('未登录')||d.detail.includes('登录')){
-        msg+='<br><button class="btn btn-sm btn-primary" style="margin-top:8px;" onclick="doRelogin()">点击扫码登录</button>';
+        msg+='<br><button class="btn btn-sm btn-primary" style="margin-top:8px;" onclick="doRelogin()">打开助手登录页</button>';
       }
       document.getElementById('searchStatus').innerHTML='<div style="color:var(--red);margin-top:8px;">'+msg+'</div>';
       return;
@@ -1806,7 +1889,7 @@ function loadSettings(){
     let s=d.settings||{};
     setVal('setGreeting',s.greeting_template||'');
     setVal('setStyle',s.ai_reply_style||'professional');
-    setVal('setDailyLimit',s.daily_apply_limit||'15');
+    setVal('setDailyLimit',s.daily_apply_limit||'100');
     setVal('setExpMin',s.experience_min||'0');
     setVal('setExpMax',s.experience_max||'3');
     setVal('setSalaryMin',s.salary_min||'');

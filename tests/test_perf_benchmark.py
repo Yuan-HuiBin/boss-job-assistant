@@ -17,6 +17,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 class TestPerformanceBenchmarks:
     """性能基准 - 验证优化效果。"""
 
+    @pytest.fixture(autouse=True)
+    def isolated_database(self, test_db):
+        """性能检查与普通单元测试一样使用临时数据。"""
+
     def test_search_endpoint_response_time(self):
         """搜索接口应快速返回（不阻塞评分）。"""
         from fastapi.testclient import TestClient

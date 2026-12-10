@@ -391,7 +391,7 @@ def purge_old_trashes(days: int = 7) -> int:
     count = row.rowcount
     if count > 0:
         _log_delete(db, "purge", count, detail=f"自动清理{days}天前的回收站")
-        db.commit()
+    db.commit()
     return count
 
 

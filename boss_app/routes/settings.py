@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, UploadFile, File, HTTPException
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, field_validator
 
+from ..config import MAX_DAILY_APPLY_LIMIT
 from ..core.websocket import ws_manager
 from ..models.application import (
     get_today_application_count,
@@ -43,11 +45,12 @@ router = APIRouter()
 
 
 def _get_active_resume_summary() -> str:
-    """获取当前激活简历的摘要，如果没有则回退到旧的 settings。"""
-    active = get_active_resume()
-    if active and active.get("summary"):
-        return active["summary"]
-    return get_setting("resume_summary", "")
+    from ..services.career import current_resume_text
+    from boss_app.models.settings import get_setting
+    text, _ = current_resume_text()
+    preferences = get_setting("career_preferences", "")
+    prefix = f"本人明确偏好（不是已有经历）：{preferences}\n\n" if preferences else ""
+    return prefix + text[:6000]
 
 
 # ══════════════════════════════════════
@@ -63,6 +66,11 @@ class SettingsUpdate(BaseModel):
     ai_platform: Optional[str] = None
     daily_apply_limit: Optional[str] = None
     auto_reply_enabled: Optional[str] = None
+    auto_send_resume_enabled: Optional[str] = None
+    auto_exchange_wechat_enabled: Optional[str] = None
+    auto_exchange_phone_enabled: Optional[str] = None
+    auto_accept_location_enabled: Optional[str] = None
+    boss_resume_name: Optional[str] = None
     min_reply_delay_sec: Optional[str] = None
     max_reply_delay_sec: Optional[str] = None
     reply_delay_min: Optional[str] = None  # 前端别名
@@ -94,6 +102,19 @@ class SettingsUpdate(BaseModel):
     salary_unit: Optional[str] = None
     company_blacklist: Optional[str] = None
     hr_blacklist: Optional[str] = None
+
+    @field_validator("daily_apply_limit")
+    @classmethod
+    def validate_daily_apply_limit(cls, value):
+        if value is None:
+            return value
+        try:
+            limit = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"每日投递上限应为 1–{MAX_DAILY_APPLY_LIMIT} 的整数") from exc
+        if not 1 <= limit <= MAX_DAILY_APPLY_LIMIT:
+            raise ValueError(f"每日投递上限应为 1–{MAX_DAILY_APPLY_LIMIT} 的整数")
+        return str(limit)
 
 
 # ══════════════════════════════════════
@@ -137,8 +158,20 @@ async def update_settings(req: SettingsUpdate):
             real_key = FIELD_ALIASES.get(k, k)
             set_setting(real_key, str(v))
             updates[k] = str(v)
+    if any(key in updates for key in ("ai_key_configured", "ai_model", "ai_base_url")):
+        import sys
+        for module_name in ("llm_client", "interview.llm_client"):
+            module = sys.modules.get(module_name)
+            if module is not None and hasattr(module, "_config_cache"):
+                module._config_cache.update(data=None, ts=0.0)
     await ws_manager.broadcast({"type": "settings_updated", "updates": updates})
     return {"status": "ok", "updated": updates}
+
+
+@router.post("/api/settings/ai-key/reveal")
+def reveal_ai_key():
+    """本人点击小眼睛时读取密钥；普通设置列表和广播仍不包含密钥。"""
+    return JSONResponse({"api_key": get_setting("ai_api_key", "")}, headers={"Cache-Control": "no-store"})
 
 
 class SmartGreetingRequest(BaseModel):
@@ -216,7 +249,7 @@ def get_funnel():
 
 # 简历文件大小限制：5MB
 MAX_RESUME_SIZE = 5 * 1024 * 1024
-ALLOWED_RESUME_EXT = {".pdf", ".txt", ".md"}
+ALLOWED_RESUME_EXT = {".pdf", ".docx", ".txt", ".md"}
 
 
 @router.post("/api/settings/resume/upload")
@@ -301,7 +334,7 @@ def api_get_active_resume():
 
 
 @router.post("/api/resumes")
-async def api_create_resume(file: UploadFile = File(...)):
+async def api_create_resume(file: UploadFile = File(...), activate: bool = False):
     """上传并创建新简历。"""
     if not file.filename:
         raise HTTPException(status_code=400, detail="缺少文件名")
@@ -341,6 +374,7 @@ async def api_create_resume(file: UploadFile = File(...)):
         summary=result["summary"],
         full_text=result["full_text"],
         filename=file.filename,
+        activate=activate,
     )
 
     return {

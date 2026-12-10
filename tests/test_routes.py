@@ -143,6 +143,41 @@ class TestJobsAPI:
 
 
 class TestSettingsAPI:
+    def test_daily_limit_default_is_100(self, client):
+        c, headers = client
+        assert c.get("/api/settings", headers=headers).json()["settings"]["daily_apply_limit"] == "100"
+
+    @pytest.mark.parametrize("limit", ["50", "100"])
+    def test_daily_limit_round_trip(self, client, limit):
+        c, headers = client
+        response = c.put("/api/settings", json={"daily_apply_limit": limit}, headers=headers)
+        assert response.status_code == 200
+        assert c.get("/api/settings", headers=headers).json()["settings"]["daily_apply_limit"] == limit
+
+    @pytest.mark.parametrize("limit", ["0", "101", "50.5", "bad", ""])
+    def test_invalid_daily_limit_does_not_save_other_settings(self, client, limit):
+        from boss_app.models.settings import get_setting, set_setting
+        c, headers = client
+        set_setting("daily_apply_limit", "50")
+        before = get_setting("auto_apply_threshold")
+        response = c.put("/api/settings", json={"daily_apply_limit": limit, "auto_apply_threshold": "40"}, headers=headers)
+        assert response.status_code == 422
+        assert get_setting("daily_apply_limit") == "50"
+        assert get_setting("auto_apply_threshold") == before
+
+    def test_saved_api_key_reveal_requires_auth_and_is_not_in_normal_settings(self, client):
+        from boss_app.models.settings import set_setting
+        c, headers = client
+        set_setting("ai_api_key", "local-saved-demo-key")
+        ordinary = c.get("/api/settings", headers=headers)
+        assert "ai_api_key" not in ordinary.json()["settings"]
+        assert "local-saved-demo-key" not in ordinary.text
+        assert c.post("/api/settings/ai-key/reveal").status_code == 401
+        revealed = c.post("/api/settings/ai-key/reveal", headers=headers)
+        assert revealed.status_code == 200
+        assert revealed.json() == {"api_key": "local-saved-demo-key"}
+        assert revealed.headers["cache-control"] == "no-store"
+
     def test_get_settings(self, client):
         c, headers = client
         resp = c.get("/api/settings", headers=headers)
@@ -167,14 +202,46 @@ class TestSettingsAPI:
         assert data["text_length"] > 0
         assert "Python" in data["summary_preview"]
 
+    def test_upload_and_activate_replaces_current_resume(self, client):
+        c, headers = client
+        original = c.post(
+            "/api/resumes", files={"file": ("old.txt", b"Previous Python resume")}, headers=headers,
+        )
+        assert original.status_code == 200
+        assert c.get("/api/resumes/active", headers=headers).json()["resume"]["id"] == original.json()["id"]
+
+        resume_text = "新版中文简历，包含 Python 和接口测试经历。"
+        uploaded = c.post(
+            "/api/resumes", params={"activate": True},
+            files={"file": ("新版简历.txt", resume_text.encode("utf-8"))}, headers=headers,
+        )
+        assert uploaded.status_code == 200
+        active = c.get("/api/resumes/active", headers=headers).json()["resume"]
+        assert active["id"] == uploaded.json()["id"]
+        assert active["filename"] == "新版简历.txt"
+        assert active["full_text"] == resume_text
+        resumes = c.get("/api/resumes", headers=headers).json()["resumes"]
+        assert {resume["id"]: resume["is_active"] for resume in resumes} == {
+            original.json()["id"]: 0, active["id"]: 1,
+        }
+
     def test_resume_upload_unsupported_ext(self, client):
+        c, headers = client
+        resp = c.post(
+            "/api/settings/resume/upload",
+            files={"file": ("resume.exe", b"content", "application/octet-stream")},
+            headers=headers,
+        )
+        assert resp.status_code == 400
+
+    def test_resume_upload_invalid_docx(self, client):
         c, headers = client
         resp = c.post(
             "/api/settings/resume/upload",
             files={"file": ("resume.docx", b"content", "application/octet-stream")},
             headers=headers,
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 422
 
     def test_resume_upload_empty_file(self, client):
         c, headers = client

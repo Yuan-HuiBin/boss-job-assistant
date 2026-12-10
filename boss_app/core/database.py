@@ -10,7 +10,9 @@ import threading
 from pathlib import Path
 from typing import List, Optional
 
-DB_PATH = Path(__file__).resolve().parent.parent.parent / ".boss_profile" / "boss_state.db"
+from ..config import DATA_DIR, DEFAULT_DAILY_APPLY_LIMIT
+
+DB_PATH = DATA_DIR / "boss_state.db"
 
 _ctx_conn: contextvars.ContextVar[Optional[sqlite3.Connection]] = contextvars.ContextVar("_ctx_conn", default=None)
 _local = threading.local()
@@ -82,6 +84,13 @@ def init_db():
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS job_delivery_attempts (
+            job_key TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            application_id INTEGER,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             conversation_id INTEGER NOT NULL REFERENCES conversations(id),
@@ -110,6 +119,11 @@ def init_db():
     _migrations = [
         ("messages", "delivery_status", "TEXT"),
         ("messages", "sent_at", "TEXT"),
+        ("messages", "location_request_key", "TEXT"),
+        ("messages", "location_pending", "INTEGER"),
+        ("conversations", "job_url", "TEXT"),
+        ("conversations", "salary", "TEXT"),
+        ("conversations", "city", "TEXT"),
         ("conversations", "interest_level", "TEXT"),
         ("conversations", "hr_wechat", "TEXT"),
         ("conversations", "wechat_shared_at", "TIMESTAMP"),
@@ -228,7 +242,7 @@ def init_db():
         "greeting_template": "您好！看到贵司在招{job_title}，很感兴趣，希望有机会详细了解一下。",
         "greeting_enabled": "true",
         "ai_reply_style": "professional",
-        "daily_apply_limit": "15",
+        "daily_apply_limit": str(DEFAULT_DAILY_APPLY_LIMIT),
         "auto_reply_enabled": "false",
         "min_reply_delay_sec": "15",
         "max_reply_delay_sec": "20",
@@ -321,16 +335,19 @@ def get_active_resume() -> Optional[dict]:
     return _row_to_dict(row)
 
 
-def create_resume(name: str, summary: str, full_text: str = "", filename: str = "") -> int:
-    """创建新简历。如果没有其他激活简历，则自动激活。"""
+def create_resume(
+    name: str, summary: str, full_text: str = "", filename: str = "", *, activate: bool = False,
+) -> int:
+    """创建新简历，并按请求激活；首份简历会自动激活。"""
     db = get_db()
-    has_active = db.execute("SELECT COUNT(*) FROM resumes WHERE is_active=1").fetchone()[0]
-    is_active = 1 if has_active == 0 else 0
-    cur = db.execute(
-        "INSERT INTO resumes (name, filename, summary, full_text, text_length, is_active) VALUES (?, ?, ?, ?, ?, ?)",
-        (name, filename, summary, full_text, len(full_text), is_active),
-    )
-    db.commit()
+    with db:
+        if activate:
+            db.execute("UPDATE resumes SET is_active=0 WHERE is_active=1")
+        cur = db.execute(
+            """INSERT INTO resumes (name, filename, summary, full_text, text_length, is_active)
+               VALUES (?, ?, ?, ?, ?, NOT EXISTS (SELECT 1 FROM resumes WHERE is_active=1))""",
+            (name, filename, summary, full_text, len(full_text)),
+        )
     return cur.lastrowid
 
 

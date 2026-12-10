@@ -5,6 +5,7 @@
 """
 
 import json
+from .identity import CV_MATCH_RULES
 import re
 import sys
 from pathlib import Path
@@ -59,7 +60,7 @@ def score_job(
         prompt = f"""你是求职辅导专家。请严格根据简历与岗位的匹配度进行 0-100 分评分。
 
 ## 求职者简历摘要
-{resume_summary[:1500]}
+{resume_summary[:6000]}
 
 ## 岗位信息
 - 职位: {job_title}
@@ -126,6 +127,8 @@ def score_job(
             raw = llm_chat_deepseek(_msgs, _sp, 0.3)
         result = json.loads(_strip_code_fence(raw))
         result["has_resume"] = has_resume
+        if not has_resume and "cv_score" in result:
+            result["cv_score"] = None
         # 确保 score 在合理范围
         if result.get("score") is not None:
             result["score"] = max(0, min(100, int(result["score"])))
@@ -345,7 +348,7 @@ def score_job_combined(
     if has_resume:
         resume_section = f"""
 ## 求职者简历摘要
-{resume_summary[:1500]}"""
+{resume_summary[:6000]}"""
 
     prompt = f"""你是求职辅导专家。请对以下岗位同时进行两项评分，返回严格JSON。
 {resume_section}
@@ -360,7 +363,7 @@ def score_job_combined(
 ## 评分任务
 
 ### 任务1: CV匹配度评分 (cv_score, 0-100)
-{'评分规则（严格）：\n- 核心技能匹配（Python/RAG/LLM/Agent/FastAPI）是决定性因素\n- 仅匹配辅助技能（Docker/MySQL/Linux）而核心技能不匹配 → 最高45分\n- 岗位方向与求职目标不符（如运维/DevOps/前端/硬件）→ 最高35分\n- 核心技能匹配3个以上 → 65-80分\n- 核心技能高度匹配 → 80-95分' if has_resume else '无简历，仅评估客观维度：薪资透明度25%、JD质量25%、技能要求合理性20%、公司信息15%、发展前景15%。'}
+{CV_MATCH_RULES if has_resume else '无简历时，cv_score必须为null，只评估quality_score。'}
 
 ### 任务2: 招聘信息质量评分 (quality_score, 0-100)
 评估JD的完整度和质量。
@@ -394,6 +397,8 @@ def score_job_combined(
             raw = llm_chat_deepseek(_msgs, _sp, 0.3)
         result = json.loads(_strip_code_fence(raw))
         result["has_resume"] = has_resume
+        if not has_resume and "cv_score" in result:
+            result["cv_score"] = None
         if result.get("cv_score") is not None:
             result["cv_score"] = max(0, min(100, int(result["cv_score"])))
         if result.get("quality_score") is not None:
@@ -439,7 +444,7 @@ def score_jobs_batch(
     if has_resume:
         resume_section = f"""
 ## 求职者简历摘要
-{resume_summary[:1500]}"""
+{resume_summary[:6000]}"""
 
     # 构建多岗位 prompt
     jobs_section = ""
@@ -462,7 +467,7 @@ def score_jobs_batch(
 ## 评分任务
 对每个岗位进行两项评分：
 1. CV匹配度 (cv_score, 0-100):
-{'评分规则（严格）：\n- 核心技能匹配（Python/RAG/LLM/Agent/FastAPI）是决定性因素，只有核心技能匹配才给高分\n- 仅匹配辅助技能（Docker/MySQL/Linux）而核心技能不匹配 → 最高45分\n- 岗位方向与求职目标不符（如运维/DevOps/前端/硬件）→ 最高35分\n- 核心技能匹配3个以上 → 65-80分\n- 核心技能高度匹配 → 80-95分' if has_resume else '无简历，仅评估客观维度。'}
+{CV_MATCH_RULES if has_resume else '无简历时，cv_score必须为null，只评估quality_score。'}
 2. 招聘信息质量 (quality_score, 0-100): JD详细程度、薪资透明度、公司信息、技术要求合理性、HR可信度
 
 ## 输出格式（严格JSON数组，不要输出任何其他内容）
@@ -502,6 +507,8 @@ def score_jobs_batch(
             r.setdefault("summary", "评分完成")
             r.setdefault("quality_notes", "评分完成")
             r["has_resume"] = has_resume
+            if not has_resume:
+                r["cv_score"] = None
             if r["cv_score"] is not None:
                 r["cv_score"] = max(0, min(100, int(r["cv_score"])))
             if r["quality_score"] is not None:

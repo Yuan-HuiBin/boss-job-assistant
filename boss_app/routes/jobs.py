@@ -50,19 +50,22 @@ from ..models.application import (
     get_auto_apply_candidates,
     log_auto_apply,
 )
-from ..models.settings import get_setting
+from ..models.settings import get_setting, get_daily_apply_limit
 from ..core import state
 from ..core.database import get_active_resume
 from ..services.scorer import check_legitimacy, score_hr_activity, compute_composite_score, score_job_combined
 
 
 def _get_resume_summary() -> str:
-    """获取当前激活简历的摘要，如果没有则回退到旧的 settings。"""
-    active = get_active_resume()
-    if active and active.get("summary"):
-        return active["summary"]
-    return get_setting("resume_summary", "")
-from ..services.scraper import BossScraper
+    from ..services.career import current_resume_text
+    from boss_app.models.settings import get_setting
+    text, _ = current_resume_text()
+    preferences = get_setting("career_preferences", "")
+    prefix = f"本人明确偏好（不是已有经历）：{preferences}\n\n" if preferences else ""
+    return prefix + text[:6000]
+
+
+from ..services.scraper import BossScraper, BrowserSessionError
 from ..services.automation import check_job_match
 from ..config import CITY_MAP
 from boss_app.services.replier import generate_greeting
@@ -385,14 +388,12 @@ async def _execute_auto_apply():
     返回: 成功投递数量
     """
     global _auto_apply_running
-    if _auto_apply_running:
+    if _auto_apply_running or state.search_request_lock.locked():
         print("[自动投递] 已有智能投递任务在运行，跳过")
         return 0
-    _auto_apply_running = True
-
     threshold = int(get_setting("auto_apply_threshold", "80"))
     hr_active_required = get_setting("auto_apply_hr_active_required", "true") == "true"
-    daily_limit = int(get_setting("daily_apply_limit", "15"))
+    daily_limit = get_daily_apply_limit()
     search_keywords = get_setting("search_keywords", "")
 
     today_count = get_today_application_count()
@@ -425,10 +426,9 @@ async def _execute_auto_apply():
 
     remaining = daily_limit - today_count
     to_apply = candidates[:remaining]
+    _auto_apply_running = True
     print(f"[自动投递] 找到 {len(candidates)} 个候选，本次投递 {len(to_apply)} 个")
 
-    # 暂停聊天监控，防止监控循环抢夺浏览器锁导致页面被导航走
-    chat_monitor.pause()
 
     try:
         applied = 0
@@ -439,9 +439,8 @@ async def _execute_auto_apply():
             url = job.get("job_url", "")
 
             try:
-                greeting = get_setting("greeting_template", "").replace("{job_title}", title)
-                if not greeting:
-                    greeting = f"您好！看到贵司在招{title}，很感兴趣，希望有机会详细了解一下。"
+                # 留空时由执行层根据当前简历和岗位生成个性化招呼语。
+                greeting = None
 
                 # 构造 job_data 用于薪资/经验过滤
                 job_data = {
@@ -469,7 +468,7 @@ async def _execute_auto_apply():
                         continue
 
                 if result.get("success"):
-                    update_application_status(app_id, "applied", greeting)
+                    update_application_status(app_id, "applied")
                     log_auto_apply(app_id, job.get("composite_score", 0), job.get("hr_activity_score", 0), "success")
                     applied += 1
                     print(f"[自动投递] {title} @ {company} → 投递成功")
@@ -509,7 +508,6 @@ async def _execute_auto_apply():
 
         return applied
     finally:
-        chat_monitor.resume()
         _auto_apply_running = False
 
 
@@ -574,108 +572,30 @@ def list_jobs(status: Optional[str] = None, limit: int = 100, sort_by: str = "co
 
 
 async def _background_score_and_apply(new_ids, keyword, city, found, db_existing, page_dup):
-    """后台评分：搜索完成后异步执行详情抓取+评分，不阻塞搜索响应。"""
-    from concurrent.futures import ThreadPoolExecutor
-    scored = 0
+    """按已保存的列表信息初评，不在搜索结束后切换浏览器页面。"""
     filtered_count = 0
     try:
         filter_inactive = get_setting("filter_inactive_hr", "true") == "true"
-        resume = _get_resume_summary()
         all_jobs = get_all_active_jobs_for_legitimacy()
-
-        # Phase 1: 串行抓取详情（需要浏览器锁）
-        _scoring_cache = {}  # aid -> job dict, 避免重复 SELECT
-        for idx, aid in enumerate(new_ids):
-            job = get_application_for_scoring(aid)
-            _scoring_cache[aid] = job
-            if not job or not job.get("job_url"):
-                continue
-
-            print(f"[详情] ({idx+1}/{len(new_ids)}) 开始处理: {job.get('job_title', '')}")
-
-            try:
-                await state.browser_sync_lock.acquire()
-                try:
-                    detail = await asyncio.wait_for(
-                        state.automation.fetch_detail(job["job_url"]),
-                        timeout=20
-                    )
-                finally:
-                    state.browser_sync_lock.release()
-
-                if detail:
-                    updates = {}
-                    if detail.get("description") and not job.get("description"):
-                        updates["description"] = detail["description"]
-                    if detail.get("hr_name") and not job.get("hr_name"):
-                        updates["hr_name"] = detail["hr_name"]
-                    if detail.get("hr_title") and not job.get("hr_title"):
-                        updates["hr_title"] = detail["hr_title"]
-                    if detail.get("hr_activity"):
-                        updates["hr_activity"] = detail["hr_activity"]
-                    if updates:
-                        update_application_fields(aid, updates)
-
-                    hr_activity = detail.get("hr_activity", "")
-                    if filter_inactive and BossScraper.is_hr_inactive(hr_activity):
-                        soft_delete_application(aid)
-                        filtered_count += 1
-                        print(f"[过滤] {job.get('job_title', '')} → HR不活跃({hr_activity})")
-                        continue
-            except asyncio.TimeoutError:
-                print(f"[详情] 岗位 {aid} 超时(20s)，跳过详情")
-            except Exception as e:
-                print(f"[详情] 岗位 {aid} 抓取失败: {e}")
-
-        # Phase 2: 并行评分（LLM调用，不需要浏览器锁）
         scoreable_ids = []
+        scoring_cache = {}
         for aid in new_ids:
-            job = _scoring_cache.get(aid) or get_application_for_scoring(aid)
-            if job:
-                leg = check_legitimacy(job, all_jobs)
-                update_application_legitimacy(aid, leg["level"], leg["signals"])
-                scoreable_ids.append(aid)
+            job = get_application_for_scoring(aid)
+            if not job or job.get("deleted_at"):
+                continue
+            activity = job.get("hr_activity", "")
+            if filter_inactive and activity and BossScraper.is_hr_inactive(activity):
+                soft_delete_application(aid)
+                filtered_count += 1
+                continue
+            scoreable_ids.append(aid)
+            scoring_cache[aid] = job
 
-        def _score_one(aid):
-            job = _scoring_cache.get(aid) or get_application_for_scoring(aid)
-            if not job:
-                return 0
-            title = job.get("job_title", "")
-            company = job.get("company", "")
-            desc = job.get("description", "")
-            salary = job.get("salary", "")
-            hr_name = job.get("hr_name", "")
-            hr_activity = job.get("hr_activity", "")
-
-            cv_score = None
-            quality_score = None
-            try:
-                result = score_job_combined(title, company, desc, salary, hr_name, resume)
-                cv_score = result.get("cv_score")
-                quality_score = result.get("quality_score")
-                if cv_score is not None:
-                    update_application_score(aid, cv_score, result)
-                else:
-                    cv_score = 30
-                if quality_score is None:
-                    quality_score = 40
-            except Exception as e:
-                print(f"[评分] 合并评分失败: {e}")
-                cv_score = 30
-                quality_score = 40
-
-            hr_score = score_hr_activity(hr_activity)
-            update_application_hr_activity(aid, hr_score)
-            composite = compute_composite_score(cv_score, quality_score, hr_score)
-            update_application_composite_score(aid, composite)
-            print(f"[评分] {title} → 综合:{composite}")
-            return 1
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            results = list(pool.map(_score_one, scoreable_ids))
-        scored = sum(results)
-
-        print(f"[后台评分] 完成: {scored}/{len(new_ids)} 评分成功, 过滤 {filtered_count}")
+        # 模型调用在线程中执行；桌面状态查询和下一次搜索保持可响应。
+        scored = await asyncio.to_thread(
+            _detail_score_and_autoapply, scoreable_ids, all_jobs, scoring_cache,
+        ) if scoreable_ids else 0
+        print(f"[后台评分] 列表初评完成: {scored}/{len(new_ids)}，过滤 {filtered_count}")
         await ws_manager.broadcast({
             "type": "search_complete",
             "keyword": keyword,
@@ -695,13 +615,15 @@ async def _background_score_and_apply(new_ids, keyword, city, found, db_existing
 
 @router.post("/api/jobs/search")
 async def search_jobs(req: SearchRequest):
+    if state.search_request_lock.locked():
+        raise HTTPException(status_code=409, detail="已有搜索任务正在执行，请等待当前搜索完成")
+    async with state.search_request_lock:
+        return await _search_jobs(req)
+
+
+async def _search_jobs(req: SearchRequest):
     if not state.automation or state.automation.page is None:
-        raise HTTPException(status_code=503, detail="浏览器未启动，请先到设置Tab点击「启动浏览器」")
-    # 检查登录状态
-    if not await state.automation.is_logged_in_page():
-        raise HTTPException(status_code=401, detail="未登录BOSS直聘，请先在浏览器中扫码登录")
-    was_paused = chat_monitor.paused
-    chat_monitor.paused = True
+        raise HTTPException(status_code=503, detail="浏览器未启动，请点击右上角「启动助手」")
     try:
         # Phase 1: 搜索（持有锁，总超时120秒）
         city_code = CITY_MAP.get(req.city or get_setting("default_city", "全国"), "100010000")
@@ -709,14 +631,25 @@ async def search_jobs(req: SearchRequest):
             async def _search_with_lock():
                 await state.browser_sync_lock.acquire()
                 try:
+                    if not state.automation or state.automation.page is None:
+                        raise HTTPException(status_code=503, detail="浏览器已关闭，请重新启动助手")
+                    status = await state.automation.session_status()
+                    if status["state"] in {"security_check", "verification_required", "verification_loop"}:
+                        raise BrowserSessionError(status["message"])
+                    if not status["logged_in"]:
+                        raise HTTPException(status_code=401, detail="未登录BOSS直聘，请先在浏览器中扫码登录")
                     return await state.automation.search(req.keyword, city_code, max_pages=req.max_pages)
                 finally:
                     state.browser_sync_lock.release()
 
             jobs = await asyncio.wait_for(_search_with_lock(), timeout=120)
             print(f"[搜索] 搜索完成: 找到 {len(jobs)} 条岗位")
+        except HTTPException:
+            raise
         except asyncio.TimeoutError:
             raise HTTPException(status_code=500, detail="搜索超时(120s)，请重试")
+        except BrowserSessionError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         except Exception as e:
             print(f"[搜索] 搜索异常: {e}")
             raise HTTPException(status_code=500, detail="搜索失败，请检查浏览器状态后重试")
@@ -761,7 +694,9 @@ async def search_jobs(req: SearchRequest):
 
         # 立即返回搜索结果，评分在后台执行
         if new_ids:
-            asyncio.create_task(_background_score_and_apply(new_ids, req.keyword, req.city, len(jobs), db_existing, page_dup))
+            task = asyncio.create_task(_background_score_and_apply(new_ids, req.keyword, req.city, len(jobs), db_existing, page_dup))
+            state.background_tasks.append(task)
+            task.add_done_callback(_safe_remove_task)
 
         resp = {"jobs_found": len(jobs), "new_jobs": len(new_ids), "db_existing": db_existing, "page_duplicates": page_dup, "saved": len(new_ids), "scored": 0, "filtered": filtered_count, "jobs": result_jobs, "scoring_in_background": bool(new_ids)}
         return resp
@@ -772,8 +707,6 @@ async def search_jobs(req: SearchRequest):
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="搜索过程出错，请重试")
-    finally:
-        chat_monitor.paused = was_paused
 
 
 # ══════════════════════════════════════
@@ -1129,7 +1062,7 @@ async def apply_to_job(req: ApplyRequest):
     if not state.automation:
         raise HTTPException(status_code=503, detail="浏览器未启动")
 
-    daily_limit = int(get_setting("daily_apply_limit", "15"))
+    daily_limit = get_daily_apply_limit()
     if get_today_application_count() >= daily_limit:
         raise HTTPException(status_code=429, detail="已达到今日投递上限")
 
@@ -1178,7 +1111,7 @@ async def apply_batch(req: ApplyBatchRequest):
     if not state.automation:
         raise HTTPException(status_code=503, detail="浏览器未启动")
 
-    daily_limit = int(get_setting("daily_apply_limit", "15"))
+    daily_limit = get_daily_apply_limit()
     remaining = daily_limit - get_today_application_count()
     urls = req.job_urls[: max(0, remaining)]
 
@@ -1197,7 +1130,7 @@ async def apply_batch(req: ApplyBatchRequest):
 async def scan_current_page():
     """扫描当前BOSS搜索结果页面，提取所有可见岗位，保存到数据库并返回。"""
     if not state.automation or state.automation.page is None:
-        raise HTTPException(status_code=503, detail="浏览器未启动，请先到设置Tab点击「启动浏览器」")
+        raise HTTPException(status_code=503, detail="浏览器未启动，请点击右上角「启动助手」")
 
     try:
         async with state.browser_sync_lock:
@@ -1255,7 +1188,7 @@ async def scan_and_apply(req: ScanAndApplyRequest = ScanAndApplyRequest()):
     if not state.automation:
         raise HTTPException(status_code=503, detail="浏览器未启动")
 
-    daily_limit = int(get_setting("daily_apply_limit", "15"))
+    daily_limit = get_daily_apply_limit()
     if get_today_application_count() >= daily_limit:
         raise HTTPException(status_code=429, detail="已达到今日投递上限")
 

@@ -6,6 +6,7 @@
 from datetime import date
 from typing import Optional
 
+from ..config import DEFAULT_DAILY_APPLY_LIMIT, MAX_DAILY_APPLY_LIMIT
 from ..core.database import get_db
 
 
@@ -20,6 +21,15 @@ def get_setting(key: str, default: str = "") -> str:
     if not row:
         return default
     return row["value"] if row["value"] else default
+
+
+def get_daily_apply_limit() -> int:
+    """所有投递入口使用同一个已保存的每日上限。"""
+    try:
+        limit = int(get_setting("daily_apply_limit", str(DEFAULT_DAILY_APPLY_LIMIT)))
+    except (TypeError, ValueError):
+        limit = DEFAULT_DAILY_APPLY_LIMIT
+    return min(MAX_DAILY_APPLY_LIMIT, max(1, limit))
 
 
 def set_setting(key: str, value: str):
@@ -58,13 +68,14 @@ DEFAULT_SETTINGS = {
     # 搜索配置
     "search_keywords": "",
     "default_city": "",
+    "delivery_source": "direction",
     "search_max_pages": "3",
     # 投递配置
     "auto_apply_enabled": "false",
     "auto_apply_threshold": "60",
     "auto_apply_hr_active_required": "true",
     "filter_inactive_hr": "true",
-    "daily_apply_limit": "50",
+    "daily_apply_limit": str(DEFAULT_DAILY_APPLY_LIMIT),
     "batch_delay_min_sec": "30",
     "batch_delay_max_sec": "90",
     "experience_min": "",
@@ -78,6 +89,12 @@ DEFAULT_SETTINGS = {
     "greeting_type": "custom",
     "smart_greeting_enabled": "false",
     "auto_reply_enabled": "false",
+    "auto_send_resume_enabled": "true",
+    "auto_exchange_wechat_enabled": "false",
+    "auto_exchange_phone_enabled": "false",
+    "auto_accept_location_enabled": "true",
+    "career_preferences": "",
+    "application_mode": "review",
     "reply_style": "热情友好",
     "min_reply_delay_sec": "3",
     "max_reply_delay_sec": "8",

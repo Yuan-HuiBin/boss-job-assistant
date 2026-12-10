@@ -13,11 +13,12 @@ _score_pool = ThreadPoolExecutor(max_workers=3)
 
 
 def _get_resume_summary() -> str:
-    """获取当前激活简历的摘要，如果没有则回退到旧的 settings。"""
-    active = get_active_resume()
-    if active and active.get("summary"):
-        return active["summary"]
-    return get_setting("resume_summary", "")
+    from ..services.career import current_resume_text
+    from boss_app.models.settings import get_setting
+    text, _ = current_resume_text()
+    preferences = get_setting("career_preferences", "")
+    prefix = f"本人明确偏好（不是已有经历）：{preferences}\n\n" if preferences else ""
+    return prefix + text[:6000]
 
 
 class ScorerAgent(BaseAgent):

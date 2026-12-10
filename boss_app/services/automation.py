@@ -8,21 +8,27 @@ import json
 import random
 import re
 import time
+from urllib.parse import urlsplit
 from typing import Optional, List
 
-from playwright.async_api import Locator
+from playwright.async_api import Locator, TimeoutError as PlaywrightTimeoutError
 
-from .scraper import BossScraper, async_pause, decode_salary, STATE_FILE
+from .scraper import BossScraper, BrowserSessionError, async_pause, decode_salary, STATE_FILE
+from .chat_metadata import read_row_metadata
+from .chat_location import READ_LOCATION_JS
+from ..config import MAX_DAILY_APPLY_LIMIT
 from ..core.database import get_active_resume
-from ..models.settings import get_setting as _get_setting
+from ..models.settings import get_setting as _get_setting, get_daily_apply_limit
+from ..models.delivery_history import delivery_block_reason, claim_delivery, confirm_delivery, find_application_by_job_key
 
 
 def _get_resume_summary() -> str:
-    """获取当前激活简历的摘要，如果没有则回退到旧的 settings。"""
-    active = get_active_resume()
-    if active and active.get("summary"):
-        return active["summary"]
-    return _get_setting("resume_summary", "")
+    from .career import current_resume_text
+    from boss_app.models.settings import get_setting
+    text, _ = current_resume_text()
+    preferences = get_setting("career_preferences", "")
+    prefix = f"本人明确偏好（不是已有经历）：{preferences}\n\n" if preferences else ""
+    return prefix + text[:6000]
 
 
 def _keywords_match(job_title: str, job_desc: str, search_keywords: str) -> bool:
@@ -77,9 +83,9 @@ def check_job_match(job_data: dict, overrides: dict = None) -> tuple[bool, str]:
     except (ValueError, TypeError):
         exp_min = 0
     try:
-        exp_max = int(overrides.get("experience_max") or get_setting("experience_max", "3"))
+        exp_max = int(overrides.get("experience_max") or get_setting("experience_max", "99"))
     except (ValueError, TypeError):
-        exp_max = 3
+        exp_max = 99
     try:
         salary_min = float(overrides.get("salary_min") or get_setting("salary_min", "0") or "0")
     except (ValueError, TypeError):
@@ -190,18 +196,23 @@ SELECTORS = {
         'div:has-text("立即沟通")',
     ],
     "chat_input": [
+        '.startchat-dialog textarea.input-area',
+        'textarea[placeholder="请简短描述您的问题"]',
         "#chat-input",
         'div[contenteditable="true"]',
         '[class*="chat-input"]',
         '[placeholder*="请输入"]',
     ],
     "chat_send_button": [
+        '.startchat-dialog .send-message:not(.disable)',
         'button[type="send"]',
         ".btn-send",
         'button:has-text("发送")',
         'button[class*="send"]',
     ],
     "conversation_items": [
+        '[class^="user-list_"] li',
+        '.user-list li',
         'li[role="listitem"]',
         ".friend-content",
         '[class*="chat-item"]',
@@ -272,7 +283,7 @@ def _merge_selectors():
 _merge_selectors()
 
 # ── 绝对上限 ──
-MAX_APPLY_PER_DAY = 30
+MAX_APPLY_PER_DAY = MAX_DAILY_APPLY_LIMIT
 MAX_AUTO_REPLY_PER_DAY = 200
 
 
@@ -283,6 +294,82 @@ class BossAutomation(BossScraper):
         super().__init__(headless)
         init_db()
         self._last_click_time = 0.0  # 防抖：记录上次点击时间
+        self._chat_automation = None
+        self._shared_context = False
+        self._chat_current = None
+        self._chat_snapshot = ()
+        self.page_safety_error = ""
+
+    async def get_chat_automation(self):
+        """共享账号登录态，但使用独立页面和独立的交互状态。调用方持沟通锁。"""
+        if self._shared_context:
+            return self
+        if self._ctx is None or self.page is None or self.page.is_closed():
+            raise RuntimeError("请先启动助手浏览器并登录")
+        chat = self._chat_automation
+        if chat is not None and chat.page is not None and not chat.page.is_closed():
+            return chat
+        chat = BossAutomation(headless=self.headless)
+        chat._shared_context = True
+        chat._ctx = self._ctx
+        chat.browser_channel = self.browser_channel
+        chat._chat_opened_at = time.monotonic()
+        chat.page = await self.new_background_page()
+        chat.page.set_default_timeout(5000)
+        chat.page.set_default_navigation_timeout(20000)
+        chat.page.on("framenavigated", chat._record_security_redirect)
+        chat.page.on("close", lambda: chat._record_chat_event("page_closed"))
+        chat.page.on("response", chat._record_chat_response)
+        chat.page.on("requestfailed", chat._record_chat_request_failure)
+        self._chat_automation = chat
+        chat._record_chat_event("page_opened")
+        try:
+            if not await chat.navigate_to_chat(filter_type="all"):
+                chat._record_chat_event("startup_waiting")
+        except Exception as exc:
+            chat.last_page_error = f"沟通页暂未就绪（{type(exc).__name__}），标签页已保留"
+            chat._record_chat_event("startup_failed", detail=type(exc).__name__)
+        return chat
+
+    def _record_chat_event(self, event, *, detail=""):
+        from .chat_page import record_event
+        record_event(event, url=self.page.url if self.page else "", detail=detail)
+
+    def _record_chat_response(self, response):
+        from .chat_page import record_event
+        parsed = urlsplit(response.url)
+        if self._is_boss_url(parsed) and response.status >= 400 and response.request.resource_type in {"document", "xhr", "fetch"}:
+            record_event("http_error", url=response.url, detail=str(response.status))
+
+    def _record_chat_request_failure(self, request):
+        from .chat_page import record_event
+        if self._is_boss_url(urlsplit(request.url)) and request.resource_type in {"document", "xhr", "fetch"}:
+            failure = re.search(r"net::ERR_[A-Z_]+", request.failure or "")
+            record_event("request_failed", url=request.url, detail=failure.group() if failure else "network_error")
+
+    async def chat_page_status(self):
+        from .chat_page import page_status
+        return await page_status(self)
+
+    async def _stop_security_loop(self):
+        if self._shared_context:
+            return  # 沟通页保留验证现场，不自动跳走。
+        await super()._stop_security_loop()
+
+    async def close(self):
+        chat = self._chat_automation
+        self._chat_automation = None
+        if chat is not None:
+            await chat.close()
+        if self._shared_context:
+            if self._security_loop_task is not None:
+                self._security_loop_task.cancel()
+                await asyncio.gather(self._security_loop_task, return_exceptions=True)
+            if self.page is not None and not self.page.is_closed():
+                await self.page.close()
+            self.page = self._ctx = None
+            return
+        await super().close()
 
     # ══════════════════════════════════════
     #  底层交互 helpers
@@ -374,32 +461,60 @@ class BossAutomation(BossScraper):
 
     async def check_page_safety(self) -> bool:
         """所有自动化操作前检查页面安全状态。"""
-        try:
-            body = await self.page.inner_text("body")
-            body_lower = body.lower()
+        self.page_safety_error = ""
 
-            if await self._login_prompt_visible():
-                print("  [!] 安全检查: 需要重新登录")
-                return False
-            if any(kw in body_lower[:500] for kw in ["验证", "滑块", "拼图", "captcha", "verify"]):
-                print("  [!] 安全检查: 检测到验证码")
-                return False
-            # 只在弹窗/对话框中检测账号异常关键词，避免误报
-            try:
-                dialogs = await self.page.locator('[class*="dialog"], [class*="modal"], [class*="popup"], [class*="tip"]').all_inner_texts()
-                dialog_text = " ".join(dialogs).lower()
-                if any(kw in dialog_text for kw in ["账号异常", "违规", "限制使用", "冻结"]):
-                    print("  [!] 安全检查: 账号异常")
-                    return False
-                if any(kw in dialog_text for kw in ["操作太频繁", "稍后再试", "休息一下"]):
-                    print("  [!] 安全检查: 操作频率限制")
-                    return False
-            except Exception:
-                pass
-            return True
-        except Exception:
-            print("  [!] 安全检查: 页面异常，无法检测")
+        def blocked(message):
+            self.page_safety_error = message
+            print(f"  [!] 安全检查: {message}")
             return False
+
+        try:
+            if self._shared_context:
+                status = await self.chat_page_status()
+                return True if status["state"] == "ready" else blocked(status["message"])
+            self._ensure_security_check_clear()
+            self._verify_boss_navigation()
+            if await self._login_prompt_visible():
+                return blocked("BOSS 登录已失效，请重新登录")
+            signals = await self.page.evaluate("""() => {
+                const visible = el => {
+                    const rect = el.getBoundingClientRect();
+                    if (!rect.width || !rect.height) return false;
+                    for (let node = el; node; node = node.parentElement) {
+                        const style = getComputedStyle(node);
+                        if (style.display === 'none' || style.visibility === 'hidden' ||
+                            style.opacity === '0' || node.getAttribute('aria-hidden') === 'true') return false;
+                    }
+                    return true;
+                };
+                const shown = selectors => [...document.querySelectorAll(selectors)].filter(visible);
+                const panels = shown('[role="dialog"], [role="alert"], [class*="verify"], [class*="captcha"], [class*="dialog"], [class*="modal"], [class*="popup"], [class*="tip"], .toast')
+                    .filter(el => !el.closest('.job-sec-text, .job-detail-section, .job-description, .message-item, [class*="message-item"]')
+                        && !el.querySelector('.message-list'));
+                const warning = panels.map(el => el.innerText || '').join(' ');
+                const body = document.body?.innerText || '';
+                const hasJob = shown('.job-sec-text, .job-detail-section, .job-description, .rec-job-list .job-name[href*="/job_detail/"]').length > 0 ||
+                    shown('a, button, [role="button"]').some(el => /立即沟通|继续沟通|立即投递|投递简历/.test(el.innerText || ''));
+                const verification = /安全验证|滑动验证|请完成验证|拖动滑块|验证码不正确|完成拼图|captcha|verify you are human|verification required/i;
+                return {
+                    verification: verification.test(warning) ||
+                        (!hasJob && body.length < 200 && verification.test(body)) ||
+                        shown('iframe[src*="/verify"], iframe[src*="captcha"]').length > 0,
+                    restricted: /账号异常|违规|限制使用|冻结/.test(warning),
+                    rateLimited: /操作太频繁|稍后再试|休息一下/.test(warning)
+                };
+            }""")
+            if signals["verification"]:
+                return blocked("BOSS 页面要求完成安全验证，请在后台画面中完成后重试")
+            if signals["restricted"]:
+                return blocked("BOSS 页面显示账号异常或使用限制，请检查后台画面")
+            if signals["rateLimited"]:
+                return blocked("BOSS 页面提示操作过于频繁，请稍后再试")
+            return True
+        except BrowserSessionError as exc:
+            return blocked(str(exc))
+        except Exception as exc:
+            return blocked(f"BOSS 页面安全状态读取失败（{type(exc).__name__}），未继续操作")
 
     # ══════════════════════════════════════
     #  Session 保活 & 心跳
@@ -420,24 +535,10 @@ class BossAutomation(BossScraper):
             return False
 
     async def keep_alive(self):
-        """主动保活: 在聊天页保持 BOSS session 活跃。已登录时用轻量操作代替完整刷新。"""
+        """只读取当前页状态，不导航、刷新或模拟鼠标和滚动操作。"""
         try:
-            current_url = self.page.url
-            need_navigate = "/web/geek/chat" not in current_url
-            try:
-                if need_navigate:
-                    await self.page.goto("https://www.zhipin.com/web/geek/chat", wait_until="load", timeout=30000)
-                    await async_pause(2, 4)
-                else:
-                    # 已在聊天页，轻量滚动模拟用户活动，避免频繁 reload 被检测
-                    try:
-                        await self.page.mouse.move(random.randint(200, 600), random.randint(300, 500))
-                        await asyncio.sleep(random.uniform(0.5, 1.0))
-                        await self.page.evaluate("window.scrollBy(0, %d)" % random.randint(-100, 100))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            if self._shared_context:
+                return (await self.chat_page_status())["state"] == "ready"
             return await self.check_logged_in()
         except Exception:
             return False
@@ -456,7 +557,7 @@ class BossAutomation(BossScraper):
     #  自动投递
     # ══════════════════════════════════════
 
-    async def apply_to_job(self, job_url: str, greeting: Optional[str] = None, job_data: dict = None) -> dict:
+    async def apply_to_job(self, job_url: str, greeting: Optional[str] = None, job_data: dict = None, *, resume_checked=False) -> dict:
         """
         对单个岗位执行投递流程:
         1. 打开详情页
@@ -469,7 +570,7 @@ class BossAutomation(BossScraper):
         def _get_app():
             nonlocal _cached_app
             if _cached_app is None:
-                _cached_app = get_application_by_url(job_url)
+                _cached_app = find_application_by_job_key(job_url)
             return _cached_app
 
         if not job_url:
@@ -477,28 +578,18 @@ class BossAutomation(BossScraper):
 
         # 日限检查
         today_count = get_today_application_count()
-        daily_limit = int(get_setting("daily_apply_limit", "15"))
+        daily_limit = get_daily_apply_limit()
         if today_count >= min(daily_limit, MAX_APPLY_PER_DAY):
             return {"success": False, "message": f"已达今日上限({today_count}条)"}
 
-        # 48小时内已投递过的岗位不再重复投递
+        # 职位 ID 永久查重，包含带追踪参数和软删除的历史记录。
+        blocked = delivery_block_reason(job_url)
+        if blocked:
+            return {"success": False, "message": blocked, "skipped": True}
         existing_app = _get_app()
-        if existing_app:
-            try:
-                from datetime import datetime, timedelta
-                # 优先用 greeting_sent_at，其次用 updated_at（status=applied 时）
-                ts = existing_app.get("greeting_sent_at") or ""
-                if not ts and existing_app.get("status") == "applied":
-                    ts = existing_app.get("updated_at") or ""
-                if ts:
-                    sent_time = datetime.fromisoformat(ts.replace(" ", "T").split("+")[0].split(".")[0])
-                    if datetime.now() - sent_time < timedelta(hours=48):
-                        return {"success": False, "message": "48小时内已投递过", "skipped": True}
-            except Exception:
-                pass
 
         # 经验匹配和薪资匹配检查
-        if job_data:
+        if job_data and not resume_checked:
             is_match, reason = check_job_match(job_data)
             if not is_match:
                 print(f"  [>>] 跳过: {reason}")
@@ -511,14 +602,16 @@ class BossAutomation(BossScraper):
             await async_pause(1, 2)
 
             if not await self.check_page_safety():
-                return {"success": False, "message": "安全检查未通过"}
+                return {"success": False, "message": self.page_safety_error or "安全检查未通过"}
+
+            if urlsplit(self.page.url).path.rstrip("/") != urlsplit(job_url).path.rstrip("/"):
+                return {"success": False, "message": "职位详情页发生跳转，未继续投递"}
 
             # 检查是否已投递
             if await self._has_text("已沟通", "继续沟通"):
                 existing = _get_app()
-                if existing and existing["status"] == "pending":
-                    update_application_status(existing["id"], "applied")
-                return {"success": True, "message": "已投递过", "already_applied": True}
+                confirm_delivery(job_url, existing["id"] if existing else None)
+                return {"success": False, "message": "BOSS 显示已沟通，不重复投递", "skipped": True, "already_applied": True}
 
             # 关闭可能的弹窗
             await self._dismiss_popups()
@@ -576,6 +669,8 @@ class BossAutomation(BossScraper):
                         return {found: false};
                     }""")
                     if btn_info and btn_info.get("found"):
+                        if not claim_delivery(job_url, existing_app["id"] if existing_app else None):
+                            return {"success": False, "skipped": True, "message": "已投递或已有待核查记录，跳过"}
                         await self.page.mouse.click(btn_info["x"], btn_info["y"])
                         apply_btn = True  # 标记已点击
                         await async_pause(2, 3)
@@ -587,10 +682,10 @@ class BossAutomation(BossScraper):
 
             # 用 force=True 绕过可能的遮罩（如果 apply_btn 是 True，说明已通过 JS 点击）
             if apply_btn is not True:
-                try:
-                    await apply_btn.click(force=True, timeout=10000)
-                except Exception:
-                    await self._safe_click(apply_btn)
+                if not claim_delivery(job_url, existing_app["id"] if existing_app else None):
+                    return {"success": False, "skipped": True, "message": "已投递或已有待核查记录，跳过"}
+                # 单次点击结果不明时保留 pending，不能自动再点。
+                await apply_btn.click(timeout=10000)
             await async_pause(2, 3)
 
             # 检查限制消息
@@ -601,11 +696,15 @@ class BossAutomation(BossScraper):
             chat_input = await self._find_element(SELECTORS["chat_input"], timeout_ms=5000)
 
             # 发送招呼语
-            if not greeting:
+            quick_greeting = await self._confirmed_quick_greeting()
+            if quick_greeting:
+                # BOSS 点击立即沟通后可能已代发默认问候，以可见成功回执为准。
+                greeting_text = quick_greeting
+            elif not greeting:
                 # 使用智能打招呼生成
                 from .replier import generate_smart_greeting
                 resume_summary = _get_resume_summary()
-                greeting_text = generate_smart_greeting(
+                greeting_text = await asyncio.to_thread(generate_smart_greeting,
                     job_title=job_data.get("title", "") if job_data else "",
                     company=job_data.get("company", "") if job_data else "",
                     salary=job_data.get("salary", "") if job_data else "",
@@ -615,13 +714,17 @@ class BossAutomation(BossScraper):
                 )
             else:
                 greeting_text = greeting
-            greeting_sent = False
-            if chat_input and greeting_text:
+            greeting_sent = bool(quick_greeting)
+            if not greeting_sent and chat_input and greeting_text:
                 greeting_sent = await self.send_message(greeting_text)
                 if greeting_sent:
                     print(f"  [OK] 招呼语已发送")
                 else:
                     print(f"  [!] 招呼语发送失败")
+
+            # 未确认消息发送，不能当成投递成功继续计数。
+            if not greeting_sent:
+                return {"success": False, "message": "已尝试发起沟通，但招呼语未确认发送，请在 BOSS 会话中核查", "unconfirmed": True}
 
             # 记录到 SQLite
             existing = _get_app()
@@ -706,8 +809,9 @@ class BossAutomation(BossScraper):
                         pass
 
             increment_daily_stat("applications_sent")
+            confirm_delivery(job_url, app_id)
             print(f"  [OK] 投递成功")
-            return {"success": True, "message": "投递成功", "application_id": app_id}
+            return {"success": True, "message": "已发起沟通并发送招呼语", "greeting_sent": True, "attachment_sent": False, "application_id": app_id}
 
         except Exception as e:
             print(f"  [FAIL] 投递失败: {e}")
@@ -755,8 +859,22 @@ class BossAutomation(BossScraper):
           - "all": 切到「全部」标签（用于同步/爬取所有会话）
         """
         try:
-            await self.page.goto("https://www.zhipin.com/web/geek/chat", wait_until="load", timeout=45000)
+            self._ensure_security_check_clear()
+            current = urlsplit(self.page.url)
+            if not self._is_boss_url(current) or current.path.rstrip("/") != "/web/geek/chat":
+                try:
+                    await self.page.goto("https://www.zhipin.com/web/geek/chat", wait_until="domcontentloaded", timeout=20000)
+                except PlaywrightTimeoutError:
+                    self.last_page_error = "沟通页加载超时，标签页已保留"
+                    self._record_chat_event("navigation_timeout")
+            if self._shared_context:
+                # 首页加载成功不代表聊天列表已返回；由监控任务继续等待，不刷新、不关页。
+                return (await self.chat_page_status())["state"] == "ready"
             await async_pause(2, 3)
+            if urlsplit(self.page.url).path.rstrip('/') != '/web/geek/chat':
+                return False
+            if not await self.check_logged_in():
+                return False
             # 根据 filter_type 点击对应标签
             tab_text = "全部" if filter_type == "all" else "未读"
             for sel in [
@@ -808,18 +926,14 @@ class BossAutomation(BossScraper):
                         }""")
                             or ""
                         )
-                    has_unread = False
-                    try:
-                        badge = el.locator('.red-dot, [class*="unread"]').first
-                        has_unread = await badge.is_visible()
-                    except Exception:
-                        pass
+                    metadata = await read_row_metadata(el)
+                    metadata["hr_name"] = hr_name
                     conversations.append(
                         {
                             "text": text,
-                            "has_unread": has_unread,
                             "element": el,
                             "hr_name": hr_name,
+                            **metadata,
                         }
                     )
                 except Exception:
@@ -856,6 +970,10 @@ class BossAutomation(BossScraper):
 
         return conversations
 
+    async def read_current_chat_info(self) -> dict:
+        from .chat_metadata import read_current_metadata
+        return await read_current_metadata(self.page)
+
     async def read_visible_messages(self) -> List[dict]:
         """读取当前右侧聊天窗口中的可见消息。
 
@@ -865,7 +983,12 @@ class BossAutomation(BossScraper):
         """
         # ── 安全验证检测 ──
         try:
-            verify_text = await self.page.evaluate("""() => {
+            if self._shared_context:
+                if not await self.check_page_safety():
+                    return []
+                verify_text = ""
+            else:
+                verify_text = await self.page.evaluate("""() => {
                 const body = document.body ? document.body.innerText : '';
                 if (body.includes('异常访问') || body.includes('安全验证') || body.includes('请完成验证')) {
                     return body.substring(0, 200);
@@ -881,6 +1004,7 @@ class BossAutomation(BossScraper):
 
         try:
             raw = await self.page.evaluate("""() => {
+                const readLocation = """ + READ_LOCATION_JS + """;
                 const result = [];
                 const seen = new Set();
                 const vw = window.innerWidth || 1200;
@@ -892,29 +1016,31 @@ class BossAutomation(BossScraper):
                 };
 
                 const clean = text => (text || '')
-                    .replace(/^(已读|未读|送达|发送失败|已发送)\\s*/g, '')
-                    .replace(/\\n?(已读|未读|送达|发送失败|已发送)$/g, '')
+                    .replace(/^(已读|未读|送达|发送失败|发送中|已发送)\\s*/g, '')
+                    .replace(/\\n?(已读|未读|送达|发送失败|发送中|已发送)$/g, '')
                     .trim();
 
                 const pickStatus = text => {
-                    const m = (text || '').match(/(^|\\n)\\s*(已读|未读|送达|发送失败|已发送)\\s*(\\n|$)/);
+                    const m = (text || '').match(/(^|\\n)\\s*(已读|未读|送达|发送失败|发送中|已发送)\\s*(\\n|$)/);
                     return m ? m[2] : '';
                 };
 
                 // 系统消息关键词
                 const systemPatterns = [
                     /^\\d+条消息$/, /^你与该职位/, /^对方已同意/, /^您的附件简历/,
-                    /^发简历.*换电话/, /^换微信/, /^已发送简历/, /^系统消息/,
+                    /^发简历.*换电话/, /^已发送简历/, /^系统消息/,
                     /^打招呼/, /^对方已查看/, /^该职位已/, /^投递成功/,
                     /^消息已发出/, /^您已/, /^对方已/, /^职位已/
                 ];
                 const isSystemMsg = text => {
+                    if (/(请求|希望|想|申请|索要).*(简历|微信|电话|手机)/.test(text)) return false;
                     for (const p of systemPatterns) { if (p.test(text)) return true; }
                     return false;
                 };
 
                 // ── 按优先级逐个尝试选择器，只用第一个返回结果的 ──
                 const selectorList = [
+                    '.startchat-dialog .message-list li.message-item',
                     'li.message-item, li[class*="message-item"]',
                     '[class^="message-item_"]',
                     '[class*="chat-message"]',
@@ -934,9 +1060,10 @@ class BossAutomation(BossScraper):
                     if (processed.has(el)) continue;
                     if (!visible(el)) continue;
                     const r = el.getBoundingClientRect();
+                    const location = readLocation(el);
 
                     // 必须在聊天区域（右侧 60%），有合理尺寸
-                    if (r.width < 80 || r.height < 12 || r.height > 400) continue;
+                    if (r.width < 80 || r.height < 12 || r.height > (location ? 1600 : 400)) continue;
                     if (r.left + r.width / 2 < vw * 0.35) continue;
 
                     // 跳过按钮/输入框/链接
@@ -944,14 +1071,21 @@ class BossAutomation(BossScraper):
                     if (el.children.length > 20) continue;
 
                     const fullText = el.innerText || '';
-                    const content = clean(fullText);
+                    const cls = el.className || '';
+                    const explicitlyMe = /(^|[ _-])(item-myself|myself|self)([ _-]|$)/.test(cls);
+                    const explicitlyHr = /(^|[ _-])(item-friend|item-other|friend|other|receive|received)([ _-]|$)/.test(cls);
+                    const textNode = el.querySelector('.text, .message-text, .text-content, .msg-text');
+                    const content = location ? location.content : clean(textNode?.innerText || fullText);
+                    // 附件发送回执位于居中的系统消息中，也代表本人已经发送。
+                    const resumeReceipt = !explicitlyHr && /^您的附件简历[\\s\\S]*已发送(?:给\\s*Boss)?/i.test(content);
                     if (!content || content.length > 1000) continue;
                     if (/^(已读|未读|送达|发送失败|已发送)$/.test(content)) continue;
-                    if (isSystemMsg(content)) continue;
+                    if (isSystemMsg(content) && !resumeReceipt && !(explicitlyMe && /简历|\\.(pdf|docx?)/i.test(content))) continue;
 
                     // ── 发送者识别：老版本方式 ──
-                    const cls = el.className || '';
-                    const sender = cls.includes('item-myself') || cls.includes('myself') || cls.includes('self') || r.left > vw * 0.52 ? 'me' : 'hr';
+                    const quickChat = !!el.closest('.startchat-dialog');
+                    const bubbleRect = textNode?.getBoundingClientRect() || r;
+                    const sender = quickChat || explicitlyMe || resumeReceipt ? 'me' : explicitlyHr ? 'hr' : bubbleRect.left > vw * 0.52 ? 'me' : 'hr';
 
                     // ── 提取时间戳 ──
                     let msgTime = '';
@@ -963,10 +1097,10 @@ class BossAutomation(BossScraper):
                     }
 
                     // ── 提取状态（仅自己发的消息）──
-                    const status = sender === 'me' ? pickStatus(fullText) : '';
+                    const status = resumeReceipt ? '已发送' : sender === 'me' ? (quickChat ? (el.querySelector('.status')?.innerText || '').trim() : pickStatus(fullText)) : '';
 
                     // ── 去重：sender + content + time 三元组 ──
-                    const dedupKey = sender + '|' + content.substring(0, 80) + '|' + msgTime;
+                    const dedupKey = sender + '|' + content + '|' + msgTime + (location ? '|' + location.requestKey : '');
                     if (seen.has(dedupKey)) continue;
                     seen.add(dedupKey);
 
@@ -974,7 +1108,9 @@ class BossAutomation(BossScraper):
                     const descendants = el.querySelectorAll('*');
                     for (const d of descendants) processed.add(d);
 
-                    result.push({ sender, content, status, time: msgTime });
+                    result.push({ sender, content, status, time: msgTime,
+                        ...(location ? {location_request_key: location.requestKey,
+                            location_pending: sender === 'hr' && location.pending} : {}) });
                 }
 
                 return result;
@@ -985,7 +1121,11 @@ class BossAutomation(BossScraper):
         except Exception:
             return []
 
-    async def open_conversation_by_name(self, hr_name: str) -> bool:
+    async def accept_work_location(self, request_key: str) -> bool:
+        from .chat_location import accept_work_location
+        return await accept_work_location(self, request_key)
+
+    async def open_conversation_by_name(self, hr_name: str, company: str = "") -> bool:
         """在聊天页中按 HR 名字定位并打开对应会话。
 
         流程：
@@ -1012,8 +1152,10 @@ class BossAutomation(BossScraper):
                 pure_name = hr_name
 
             # ── 第一步：确保在聊天页 ──
-            current_url = self.page.url
-            if "/web/geek/chat" not in current_url:
+            current = urlsplit(self.page.url)
+            if not self._is_boss_url(current) or current.path.rstrip("/") != "/web/geek/chat":
+                if self._shared_context:
+                    return False  # 监控中发生跳转时保留原页，等待本人处理。
                 await self.page.goto(
                     "https://www.zhipin.com/web/geek/chat",
                     wait_until="domcontentloaded",
@@ -1021,22 +1163,43 @@ class BossAutomation(BossScraper):
                 )
                 await async_pause(1, 2)
 
-            # 切换到「全部」标签，确保能看到所有会话（不仅是未读）
-            for sel in [
-                'span.label-name:has-text("全部")',
-                'li:has-text("全部")',
-                '.label-name:has-text("全部")',
-            ]:
-                try:
-                    tab = self.page.locator(sel).first
-                    if await tab.is_visible():
-                        await tab.click()
-                        await async_pause(1, 2)
-                        break
-                except Exception:
-                    pass
+            # ── 安全验证检测 ──
+            if not await self.check_page_safety():
+                return False
 
-            # 等待会话列表加载完成
+            # 必须唯一匹配姓名和公司，防止同名招聘方串聊。
+            candidates = self.page.locator(
+                '[class^="user-list_"] li:visible, .user-list li:visible, '
+                'li[role="listitem"]:visible, [class*="session-item"]:visible'
+            ).filter(has_text=re.compile(re.escape(pure_name)))
+            async def matching_rows():
+                from ..models.conversation import _same_company
+                matches = []
+                for candidate in await candidates.all():
+                    info = await read_row_metadata(candidate)
+                    if info["hr_name"] == pure_name and (not company or _same_company(info["company"], company)):
+                        matches.append(candidate)
+                return matches
+
+            matches = await matching_rows()
+            # 已有目标行时直接打开，避免反复点「全部」让列表重新请求。
+            # 只有当前筛选可能隐藏目标时才切换一次。
+            if not matches:
+                for sel in [
+                    'span.label-name:has-text("全部")',
+                    'li:has-text("全部")',
+                    '.label-name:has-text("全部")',
+                ]:
+                    try:
+                        tab = self.page.locator(sel).first
+                        if await tab.is_visible():
+                            await tab.click()
+                            await async_pause(1, 2)
+                            matches = await matching_rows()
+                            break
+                    except Exception:
+                        pass
+            # 筛选可能让列表为空，先按需切换，再等待列表显示。
             try:
                 await self.page.wait_for_selector(
                     '[class^="user-list_"], .user-list, li[role="listitem"]',
@@ -1044,97 +1207,11 @@ class BossAutomation(BossScraper):
                 )
             except Exception:
                 await async_pause(2, 3)
-
-            # ── 安全验证检测 ──
-            try:
-                page_text = await self.page.evaluate("() => document.body.innerText.substring(0, 2000)")
-                if any(kw in page_text for kw in ["异常访问", "安全验证", "请完成验证", "滑动验证"]):
-                    print(f"  [!] 检测到安全验证页面，无法打开会话 ({pure_name})")
-                    return False
-            except Exception:
-                pass
-
-            # ── 第二步：使用动态类名匹配会话列表项并点击 ──
+            matches = await matching_rows()
             clicked = False
-
-            # 调试：检查当前页面状态
-            try:
-                current_url = self.page.url
-                print(f"  [DEBUG] 当前URL: {current_url}")
-                # 检查各种会话列表选择器
-                for sel in ['[class^="user-list_"] li', '.user-list li', 'li[role="listitem"]']:
-                    count = await self.page.locator(sel).count()
-                    if count > 0:
-                        print(f"  [DEBUG] '{sel}' 找到 {count} 个")
-                        # 获取第一个会话的名字
-                        first_text = await self.page.locator(sel).first.inner_text()
-                        print(f"  [DEBUG] 第一个会话: {first_text[:50]}")
-                        break
-            except Exception as e:
-                print(f"  [DEBUG] 检查页面状态失败: {e}")
-
-            # 策略 1：Playwright locator 匹配会话列表项
-            for sel in [
-                f'[class^="user-list_"] li:has-text("{pure_name}")',
-                f'.user-list li:has-text("{pure_name}")',
-                f'li[role="listitem"]:has-text("{pure_name}")',
-                f'[class*="conversation"]:has-text("{pure_name}")',
-            ]:
-                try:
-                    loc = self.page.locator(sel).first
-                    if await loc.count() > 0 and await loc.is_visible():
-                        await loc.click(timeout=3000)
-                        clicked = True
-                        break
-                except Exception:
-                    continue
-
-            # 策略 2：JS 精确匹配（兜底）
-            if not clicked:
-                clicked = await self.page.evaluate(
-                    """(name) => {
-                        const visible = el => {
-                            const r = el.getBoundingClientRect();
-                            const s = getComputedStyle(el);
-                            return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-                        };
-                        // 动态类名选择器
-                        const selectors = [
-                            '[class^="user-list_"] li',
-                            '.user-list li',
-                            'li[role="listitem"]',
-                            '[class*="conversation"] li',
-                            '[class*="session-item"]',
-                        ];
-                        const candidates = [];
-                        document.querySelectorAll(selectors.join(',')).forEach(el => {
-                            if (!visible(el)) return;
-                            const text = (el.innerText || '').trim();
-                            if (text.length < 2 || text.length > 300) return;
-                            if (!text.includes(name)) return;
-                            // 精确匹配：名字元素或第一行
-                            const nameEl = el.querySelector(
-                                '[class*="name_"], .user-name, .name-text, [class*="name"]'
-                            );
-                            const nameText = (nameEl ? nameEl.innerText : '').trim();
-                            const firstLine = text.split('\\n')[0].trim();
-                            const isExact = nameText === name || firstLine === name;
-                            const rect = el.getBoundingClientRect();
-                            candidates.push({
-                                el, exact: isExact ? 0 : 1,
-                                area: rect.width * rect.height,
-                                top: rect.top,
-                            });
-                        });
-                        if (candidates.length === 0) return false;
-                        candidates.sort((a, b) => a.exact - b.exact || a.area - b.area || a.top - b.top);
-                        const target = candidates[0].el;
-                        target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                        target.click();
-                        return true;
-                    }""",
-                    pure_name,
-                )
+            if len(matches) == 1:
+                await matches[0].click(timeout=5000)
+                clicked = True
 
             if not clicked:
                 print(f"  [!] 未找到 HR 会话项: {pure_name} (原始: {hr_name})")
@@ -1144,7 +1221,7 @@ class BossAutomation(BossScraper):
             # 等待 [class^="message-item_"] 元素出现
             try:
                 await self.page.wait_for_selector(
-                    '[class^="message-item_"]',
+                    'li.message-item, li[class*="message-item"], [class^="message-item_"]',
                     timeout=8000,
                 )
             except Exception:
@@ -1154,13 +1231,8 @@ class BossAutomation(BossScraper):
             await async_pause(1.0, 1.5)
 
             # ── 安全验证检测（点击后）──
-            try:
-                page_text = await self.page.evaluate("() => document.body.innerText.substring(0, 1000)")
-                if any(kw in page_text for kw in ["异常访问", "安全验证", "请完成验证"]):
-                    print(f"  [!] 点击后触发安全验证 ({pure_name})")
-                    return False
-            except Exception:
-                pass
+            if not await self.check_page_safety():
+                return False
 
             print(f"  [OK] 已打开会话: {pure_name}")
             return True
@@ -1169,19 +1241,38 @@ class BossAutomation(BossScraper):
             print(f"  [!] 打开会话失败 ({pure_name}): {e}")
             return False
 
-    async def send_message(self, text: str, fast: bool = True) -> bool:
-        """逐字模拟键盘输入 + Enter 发送，确保 BOSS 检测到输入事件。"""
+    async def _confirmed_quick_greeting(self) -> str:
+        """只接受当前职位快捷窗口里明确标为已发送的消息。"""
         try:
-            # 点击输入框激活
-            try:
-                await self.page.locator("#chat-input").first.click()
-                await asyncio.sleep(0.15)
-            except Exception:
-                try:
-                    await self.page.locator('[contenteditable="true"]').first.click()
-                    await asyncio.sleep(0.15)
-                except Exception:
-                    pass
+            return await self.page.evaluate("""() => {
+                const dialogs = [...document.querySelectorAll('.startchat-dialog')]
+                    .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+                if (dialogs.length !== 1) return '';
+                const sent = [...dialogs[0].querySelectorAll('li.message-item')].filter(el => {
+                    const status = el.querySelector('.status');
+                    return status && status.classList.contains('success') && status.textContent.trim() === '已发送';
+                });
+                return (sent.at(-1)?.querySelector('.text')?.textContent || '').trim();
+            }""") or ""
+        except Exception:
+            return ""
+
+    async def send_message(self, text: str, fast: bool = True) -> bool:
+        """定位实际输入框，提交一次，并等候消息区域中的发送回执。"""
+        try:
+            if not text.strip():
+                return False
+            chat_input = await self._find_element(SELECTORS["chat_input"], timeout_ms=3000)
+            if not chat_input:
+                return False
+            quick_chat = await chat_input.evaluate("el => !!el.closest('.startchat-dialog')")
+            # 只接受这次提交后新增的本人消息；旧的同文消息不能充当本次回执。
+            previous_count = 0
+            if not quick_chat:
+                previous = await self.read_visible_messages()
+                previous_count = sum(m.get("sender") == "me" and m.get("content", "").strip() == text.strip()
+                                     for m in previous)
+            await chat_input.click()
 
             # 清除已有内容
             try:
@@ -1197,203 +1288,220 @@ class BossAutomation(BossScraper):
             await self.page.keyboard.type(text, delay=delay)
             await async_pause(0.3, 0.6)
 
-            # 按 Enter 发送
-            await self.page.keyboard.press("Enter")
-            await asyncio.sleep(random.uniform(0.5, 1))
-
-            # 验证：在右侧聊天消息区域（不是整个页面）查找刚发的消息
-            # 使用 read_visible_messages 读取最新消息，检查是否包含刚发送的内容
-            messages = await self.read_visible_messages()
-            if messages:
-                last_msg = messages[-1]
-                # 检查最后一条消息是否是我们发的，且内容匹配
-                check_text = text[:20] if len(text) >= 20 else text
-                if last_msg.get("sender") == "me" and check_text in last_msg.get("content", ""):
-                    return True
-
-            # 再试一次 Enter + 二次验证
-            try:
+            if quick_chat:
+                send_button = self.page.locator('.startchat-dialog .send-message:not(.disable)')
+                if await send_button.count() != 1 or not await send_button.is_visible():
+                    return False
+                await send_button.click()
+            else:
                 await self.page.keyboard.press("Enter")
-                await asyncio.sleep(random.uniform(0.5, 1))
-                messages2 = await self.read_visible_messages()
-                if messages2:
-                    last_msg2 = messages2[-1]
-                    check_text = text[:20] if len(text) >= 20 else text
-                    if last_msg2.get("sender") == "me" and check_text in last_msg2.get("content", ""):
+            for _ in range(12):
+                await asyncio.sleep(0.5)
+                if quick_chat:
+                    if await self._confirmed_quick_greeting() == text.strip():
                         return True
-            except Exception:
-                pass
-
+                else:
+                    messages = await self.read_visible_messages()
+                    matching = [m for m in messages if m.get("sender") == "me"
+                                and m.get("content", "").strip() == text.strip()]
+                    if len(matching) > previous_count and matching[-1].get("status") in {"已发送", "送达", "已读", "未读"}:
+                        return True  # 随后已收到招聘方回复时，也保留本次消息的成功回执。
             return False
         except Exception as e:
             print(f"  [!] send_message 失败: {e}")
             return False
 
-    async def _get_chat_security_id(self, hr_name: str = "") -> str:
-        """从 BOSS API 或页面提取对方 securityId。"""
-        for attempt in range(3):  # 重试3次
-            try:
-                # 方式1: 页面 HTML 正则搜
-                html = await self.page.content()
-                m = re.search(r'securityId["\']?\s*[:=]\s*["\']([A-Za-z0-9_~+/=-]{30,})["\']', html)
-                if m:
-                    return m.group(1)
-
-                # 方式2: JS 全局对象
-                sid = await self.page.evaluate("""() => {
-                    for (const key of Object.keys(window)) {
-                        try {
-                            const v = window[key];
-                            if (!v || typeof v !== 'object') continue;
-                            if (v.securityId) return v.securityId;
-                        } catch(e) {}
-                    }
-                    return '';
-                }""")
-                if sid:
-                    return sid
-
-                # 方式3: BOSS API 获取会话列表, 按 HR 名匹配
-                encrypt_id = ""
-                try:
-                    encrypt_id = await self.page.evaluate("""() => {
-                        for (const key of Object.keys(window)) {
-                            try { if (window[key] && window[key].encryptSystemId) return window[key].encryptSystemId; } catch(e) {}
-                        }
-                        return '';
-                    }""")
-                except Exception:
-                    pass
-
-                if encrypt_id and hr_name:
-                    url = f"https://www.zhipin.com/wapi/zprelation/friend/geekFilterByLabel?labelId=0&encryptSystemId={encrypt_id}"
-                    data = await self.page.evaluate(
-                        """async (url) => {
-                        const r = await fetch(url, {headers:{'Accept':'application/json','x-requested-with':'XMLHttpRequest'}, credentials:'include'});
-                        return await r.json();
-                    }""",
-                        url,
-                    )
-                    friends = (data or {}).get("zpData", {}).get("friends", [])
-                    for f in friends:
-                        fn = (f.get("bossName") or f.get("realName") or "").strip()
-                        if fn == hr_name:
-                            return f.get("securityId", "")
-
-                if attempt < 2:
-                    print(f"  [securityId] 第{attempt + 1}次获取失败，重试...")
-                    await async_pause(1, 2)
-
-            except Exception as e:
-                print(f"  [securityId] 获取异常: {e}")
-                if attempt < 2:
-                    await async_pause(1, 2)
-
-        print(f"  [!] securityId 获取失败（3次重试），HR: {hr_name}")
-        return ""
-
     async def _exchange_contact(self, hr_name: str, exchange_type: int, selector_key: str, label: str) -> bool:
-        """通过 BOSS API 交换联系方式（微信 type=2 / 电话 type=1），等弹窗后点「确定」。"""
-        try:
-            sid = await self._get_chat_security_id(hr_name)
-
-            if sid:
-                await self.page.evaluate(
-                    """
-                    async (args) => {
-                        await fetch('https://www.zhipin.com/wapi/zpchat/exchange/test', {
-                            method: 'POST',
-                            headers: {'Content-Type': 'application/x-www-form-urlencoded', 'x-requested-with': 'XMLHttpRequest'},
-                            body: 'securityId=' + encodeURIComponent(args.sid) + '&type=' + args.type + '&friendSource=0',
-                            credentials: 'include',
-                        });
-                    }
-                    """,
-                    {"sid": sid, "type": exchange_type},
-                )
-                print(f"  [换{label}] API /exchange/test (type={exchange_type}) 已调用")
-            else:
-                btn = await self._find_element(SELECTORS[selector_key], timeout_ms=5000)
-                if not btn:
-                    print(f"  [!] send_{label}: 无法获取 securityId 且未找到按钮")
-                    return False
-                await btn.click()
-                print(f"  [换{label}] 已点击换{label}按钮")
-
-            confirm_clicked = await self.page.evaluate("""() => {
-                return new Promise((resolve) => {
-                    let tries = 0;
-                    const check = () => {
-                        const btns = document.querySelectorAll('span');
-                        for (const b of btns) {
-                            if (b.innerText.trim() === '确定' && b.offsetParent !== null) {
-                                const parent = b.closest('.secure-exchange, .sentence-popover, .panel-contact, [class*="exchange"], [class*="popover"]');
-                                if (parent) {
-                                    b.click();
-                                    resolve(true);
-                                    return;
-                                }
-                            }
-                        }
-                        const all = document.querySelectorAll('.btn-sure-v2, span');
-                        for (const el of all) {
-                            if (el.innerText.trim() === '确定' && el.offsetParent !== null && !el.closest('.btn-outline-v2')) {
-                                el.click();
-                                resolve(true);
-                                return;
-                            }
-                        }
-                        if (++tries < 30) setTimeout(check, 300);
-                        else resolve(false);
-                    };
-                    check();
-                });
-            }""")
-            if confirm_clicked:
-                await asyncio.sleep(random.uniform(0.5, 1))
-                print(f"  [换{label}] 已点确定按钮")
-                return True
-
-            print(f"  [换{label}] 超时: 未找到确定按钮")
+        """通过当前会话的官方按钮发起交换，只报告请求已提交。"""
+        if not await self.check_page_safety():
             return False
-
-        except Exception as e:
-            print(f"  [!] send_{label} 失败: {e}")
+        try:
+            accepted = await self._accept_incoming_request(label)
+            if accepted is not None:
+                return accepted
+            btn = await self._find_element(SELECTORS[selector_key], timeout_ms=5000)
+            if not btn:
+                return False
+            await btn.click()
+            dialog = self.page.locator(
+                '[role="dialog"]:visible, .secure-exchange:visible, '
+                '.sentence-popover:visible, .panel-contact:visible, '
+                '.boss-popup__content:visible'
+            ).filter(has_text=label)
+            if await dialog.count() != 1:
+                return False
+            confirm = dialog.get_by_text(re.compile(r"^(确定|同意|交换|发送)$"), exact=True)
+            if await confirm.count() != 1:
+                return False
+            await confirm.click()
+            return True
+        except Exception as exc:
+            print(f"  [换{label}] 结果未确认: {type(exc).__name__}")
             return False
 
     async def send_wechat(self, hr_name: str = "") -> bool:
-        """通过 BOSS API 发起微信交换。"""
+        """通过当前会话的官方按钮发起微信交换。"""
         return await self._exchange_contact(hr_name, 2, "wechat_share_btn", "微信")
 
     async def send_phone(self, hr_name: str = "") -> bool:
-        """通过 BOSS API 交换手机号。"""
+        """通过当前会话的官方按钮发起电话交换。"""
         return await self._exchange_contact(hr_name, 1, "phone_share_btn", "电话")
 
     async def send_resume(self) -> bool:
-        """点击「发简历」按钮，等弹窗后点「发送」确认。"""
+        """发送账号中已上传的附件简历；多份简历时必须指定文件名。"""
+        self._resume_submission_attempted = False
+        self._resume_step("started")
+        if not await self.check_page_safety():
+            self._resume_step("page_unavailable")
+            return False
         try:
+            # 弹窗已打开时继续当前选择流程，不再点击被遮挡的“同意/发简历”。
+            if await self._resume_dialog_candidates().count():
+                return await self._send_resume_dialog()
+            accepted = await self._accept_incoming_request("简历")
+            if accepted is not None:
+                return accepted
             btn = await self._find_element(SELECTORS["resume_attach_btn"], timeout_ms=5000)
             if not btn:
-                print("  [!] send_resume: 未找到发简历按钮")
+                self._resume_step("attach_button_missing")
                 return False
             await btn.click()
-            print("  [发简历] 已点击发简历按钮")
-            await async_pause(1, 2)
+            return await self._send_resume_dialog()
 
-            # 等弹窗出现 → 点「发送」按钮
-            confirm = await self._find_element(SELECTORS["resume_confirm_btn"], timeout_ms=5000)
-            if confirm:
-                await confirm.click()
-                await asyncio.sleep(random.uniform(0.5, 1))
-                print("  [发简历] 已点发送按钮")
-                return True
-
-            # 兜底：无弹窗但已点击
-            print("  [发简历] 无弹窗，直接完成")
-            return True
-        except Exception as e:
-            print(f"  [!] send_resume 失败: {e}")
+        except Exception as exc:
+            self._resume_step("error", f"at={self._resume_send_stage} type={type(exc).__name__}")
+            print(f"  [发简历] 结果未确认: {type(exc).__name__}")
             return False
+
+    def _resume_step(self, stage: str, detail: str = "") -> None:
+        from .chat_page import record_event
+        self._resume_send_stage = stage
+        record_event("resume_send", url=getattr(self.page, "url", ""), state=stage, detail=detail)
+
+    def _resume_dialog_candidates(self) -> Locator:
+        candidates = self.page.locator(
+            '.choose-resume-dialog:visible, [role="dialog"]:visible, '
+            '.boss-popup__content:visible'
+        ).filter(has_text="简历")
+        # 当前页面的弹窗未必带 role；用截图中的标题定位包含发送按钮的最小容器。
+        titled = self.page.get_by_text("请选择要发送的简历", exact=True).locator(
+            'xpath=ancestor::*[.//*['
+            'translate(normalize-space(.)," \u00a0\u3000","")="发送" or '
+            'translate(normalize-space(.)," \u00a0\u3000","")="确定发送" or '
+            'translate(normalize-space(.)," \u00a0\u3000","")="确认发送" or '
+            'translate(normalize-space(.)," \u00a0\u3000","")="确定" or '
+            'translate(normalize-space(.)," \u00a0\u3000","")="确认"]][1]'
+        ).and_(self.page.locator(":visible"))
+        return candidates.or_(titled)
+
+    async def _send_resume_dialog(self) -> bool:
+        self._resume_step("waiting_dialog")
+        candidates = self._resume_dialog_candidates()
+        try:
+            await candidates.first.wait_for(state="visible", timeout=5000)
+        except PlaywrightTimeoutError:
+            self._resume_step("dialog_missing")
+            return False
+        # 同一个弹窗的外壳和内容可能都匹配，保留最内层；独立的多个弹窗不猜测。
+        innermost = await candidates.evaluate_all("""nodes => nodes.map((node, index) =>
+            nodes.some(other => other !== node && node.contains(other)) ? -1 : index
+        ).filter(index => index >= 0)""")
+        if len(innermost) != 1:
+            self._resume_step("dialog_ambiguous", f"count={len(innermost)}")
+            return False
+        dialog = candidates.nth(innermost[0])
+        selected_name = get_setting("boss_resume_name", "").strip()
+        files = dialog.get_by_text(re.compile(r"\.(pdf|docx?)$", re.I)).and_(self.page.locator(":visible"))
+        if selected_name:
+            target = dialog.get_by_text(selected_name, exact=True).and_(self.page.locator(":visible"))
+            try:
+                await target.first.wait_for(state="visible", timeout=4000)
+            except PlaywrightTimeoutError:
+                self._resume_step("file_missing")
+                return False
+            if await target.count() != 1:
+                self._resume_step("file_ambiguous")
+                return False
+            await target.click(timeout=4000)
+        else:
+            try:
+                await files.first.wait_for(state="visible", timeout=4000)
+            except PlaywrightTimeoutError:
+                self._resume_step("file_missing")
+                return False
+            if await files.count() != 1:
+                # 不默认发送账号里未知的简历版本。
+                self._resume_step("filename_required", f"files={await files.count()}")
+                return False
+            await files.click(timeout=4000)
+        self._resume_step("file_selected")
+        # 页面按钮可能是 a 标签，文字可能为“发 送”，还可能保留隐藏的同名按钮。
+        # 同时匹配实际控件与文字，排除隐藏元素，优先点击包住文字的真实按钮。
+        send_text = re.compile(r"^\s*(?:发\s*送|确\s*定(?:\s*发\s*送)?|确\s*认(?:\s*发\s*送)?)\s*$")
+        controls = dialog.locator('button, a, [role="button"], .btn-sure-v2, .btn-confirm').filter(has_text=send_text)
+        matches = controls.or_(dialog.get_by_text(send_text)).and_(self.page.locator(":visible"))
+        try:
+            await matches.first.wait_for(state="visible", timeout=4000)
+        except PlaywrightTimeoutError:
+            self._resume_step("send_button_missing")
+            return False
+        outermost = await matches.evaluate_all("""nodes => nodes.map((node, index) =>
+            nodes.some(other => other !== node && other.contains(node)) ? -1 : index
+        ).filter(index => index >= 0)""")
+        if len(outermost) != 1:
+            self._resume_step("send_button_ambiguous", f"count={len(outermost)}")
+            return False
+        confirm = matches.nth(outermost[0])
+        # 选中整行后按钮才启用；兼容原生 disabled 和页面自己的禁用样式。
+        for _ in range(40):
+            if await confirm.is_enabled() and not await confirm.evaluate(
+                "el => !!el.closest('.disabled, .disable, .btn-disabled, [disabled], [aria-disabled=\"true\"]')"
+            ):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            self._resume_step("send_button_disabled")
+            return False
+        self._resume_step("send_button_ready", f"tag={await confirm.evaluate('el => el.tagName')}")
+        receipts = self.page.locator(
+            'li.message-item:visible, li[class*="message-item"]:visible, [class^="message-item_"]:visible'
+        ).filter(has_text=re.compile(r"您的附件简历[\s\S]*已发送(?:给\s*Boss)?", re.I))
+        previous_count = await receipts.count()
+        self._resume_submission_attempted = True  # 从这里起结果不明时也不能自动再点一次。
+        self._resume_step("submit_attempted")
+        await confirm.click(timeout=4000)
+        self._resume_step("waiting_receipt")
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            if await receipts.count() > previous_count:
+                self._resume_step("confirmed")
+                return True
+        self._resume_step("receipt_missing")
+        return False  # 关闭弹窗、旧回执都不能证明本次附件已发送。
+
+    async def _accept_incoming_request(self, label: str) -> Optional[bool]:
+        """优先响应当前来信中的官方请求卡片，避免重新发起交换。"""
+        cards = self.page.locator(
+            'li.message-item:visible, [class^="message-item_"]:visible'
+        ).filter(has_text=re.compile(r"(请求|希望|想|申请|索要).*" + label))
+        for card in reversed(await cards.all()):
+            if await card.evaluate("el => /myself|item-self/.test(el.className || '')"):
+                continue
+            accept = card.get_by_text(re.compile(r"^(同意|同意交换|同意发送|同意并发送|发送简历|发送附件简历|同意交换" + label + r")$"), exact=True)
+            if await accept.count() == 1 and await accept.is_enabled() and not await accept.evaluate(
+                "el => !!el.closest('.disabled, .disable, .btn-disabled, [aria-disabled=\"true\"]')"
+            ):
+                await accept.click()
+                if label == "简历":
+                    return await self._send_resume_dialog()
+                dialog = self.page.locator('[role="dialog"]:visible, .boss-popup__content:visible, .choose-resume-dialog:visible').filter(has_text=label)
+                if await dialog.count() == 1:
+                    confirm = dialog.get_by_text(re.compile(r"^(确定|同意|发送|确认发送)$"), exact=True)
+                    if await confirm.count() != 1:
+                        return False
+                    await confirm.click()
+                return True
+        return None
 
     # ══════════════════════════════════════
     #  页面扫描 & 一键投递
@@ -1480,368 +1588,5 @@ class BossAutomation(BossScraper):
     # ══════════════════════════════════════
 
     async def run_chat_monitor_cycle(self) -> dict:
-        """
-        一个完整的监控周期:
-        1. 导航到聊天页
-        2. 扫描未读会话
-        3. 对每个未读会话: 打开→读消息→存库→AI回复
-        """
-        result = {"checked": 0, "new_messages": 0, "replies_sent": 0}
-
-        # 只在不在聊天页时才导航
-        current_url = self.page.url
-        need_nav = "/web/geek/chat" not in current_url
-        if need_nav:
-            if not await self.navigate_to_chat():
-                print("  [监控] 导航到聊天页失败")
-                return result
-            # 导航后点击未读Tab
-            for sel in ['span.label-name:has-text("未读")', '.label-name:has-text("未读")']:
-                try:
-                    tab = self.page.locator(sel).first
-                    if await tab.is_visible():
-                        await tab.click()
-                        await asyncio.sleep(random.uniform(0.5, 1))
-                        break
-                except Exception:
-                    pass
-        # 已在聊天页时不再强制切换Tab，避免干扰用户操作
-
-        if not await self.check_page_safety():
-            print("  [监控] 安全检查未通过（登录过期/验证码等）")
-            return result
-
-        conversations = await self.poll_conversation_list()
-        result["checked"] = len(conversations)
-        print(f"  [监控] 扫描到 {len(conversations)} 个会话")
-        # 始终打印 body 内容用于调试
-        try:
-            body_text = await self.page.inner_text("body")
-            preview = (body_text or "")[:800].replace("\n", " | ")
-            print(f"  [监控] Body: {preview}")
-        except Exception:
-            pass
-
-        known_convs = list_active_conversations()
-        print(f"  [监控] 数据库已知活跃会话: {len(known_convs)}")
-
-        # 已在导航时切到「未读」Tab，当前列表都是未读。每轮上限 3 个
-        if not conversations:
-            print(f"  [监控] 无未读消息，跳过本轮")
-            return result
-        if len(conversations) > 3:
-            print(f"  [监控] 未读会话: {len(conversations)} 个，本轮只处理前3个")
-            conversations = conversations[:3]
-
-        for conv_data in conversations:
-            text = conv_data.get("text", "")
-            has_unread = conv_data.get("has_unread", False)
-            element = conv_data.get("element")
-
-            if not text:
-                continue
-
-            # 尝试匹配已知会话：用提取的 HR 名字精确匹配
-            matched_conv = None
-            extracted_name = conv_data.get("hr_name", "")
-            for kc in known_convs:
-                kc_name = kc.get("hr_name", "")
-                if kc_name and extracted_name and kc_name == extracted_name:
-                    matched_conv = kc
-                    break
-
-            if not matched_conv:
-                for kc in known_convs:
-                    kc_name = kc.get("hr_name", "")
-                    if kc_name and len(kc_name) >= 3 and kc_name in text:
-                        matched_conv = kc
-                        break
-
-            if not matched_conv:
-                lines = [l.strip() for l in text.split("\n") if l.strip()]
-                hr_name = conv_data.get("hr_name", "") or lines[0] if lines else ""
-                hr_name = hr_name[:20] if len(hr_name) > 20 else hr_name
-
-                # 过滤无效名称
-                skip_keywords = [
-                    "消息", "联系人", "沟通", "设置", "搜索", "我的", "首页",
-                    "已沟通", "继续沟通", "新对话", "系统", "通知", "BOSS",
-                    "在线", "离线", "刚刚", "分钟", "小时", "昨天", "简历",
-                    "附件", "上传", "制作", "更新", "AI",
-                ]
-                is_valid = (
-                    hr_name
-                    and len(hr_name) >= 2
-                    and not hr_name.isdigit()
-                    and not any(kw == hr_name for kw in skip_keywords)
-                    and not any(kw in hr_name and len(hr_name) <= len(kw) + 1 for kw in skip_keywords)
-                )
-                if not is_valid:
-                    print(f"  [监控] 跳过无效会话名: '{hr_name}' (原文: {text[:50]})")
-                    continue
-
-                conv_id = get_or_create_conversation(
-                    None, hr_name, conv_data.get("company", ""), conv_data.get("job_title", "")
-                )
-                known_convs = list_active_conversations()
-                matched_conv = get_conversation(conv_id)
-                if not matched_conv:
-                    continue
-                print(f"  [监控] 新建会话: {hr_name}")
-                result.setdefault("new_conversations", []).append(hr_name)
-            else:
-                conv_id = matched_conv["id"]
-                # 提取的名字比 DB 更精确时自动修正（仅当新名字更长/更完整）
-                if extracted_name and len(extracted_name) >= 2:
-                    old_name = matched_conv.get("hr_name", "")
-                    if old_name != extracted_name and old_name in extracted_name:
-                        try:
-                            get_db().execute("UPDATE conversations SET hr_name=? WHERE id=?", (extracted_name, conv_id))
-                            get_db().commit()
-                            matched_conv["hr_name"] = extracted_name
-                        except Exception:
-                            pass
-
-            # 从会话文本里提取公司名
-            if not matched_conv.get("hr_company"):
-                company_info = text.split("\n")[0] if "\n" in text else text
-
-                hr_name_part = matched_conv.get("hr_name", "")
-                if hr_name_part and len(hr_name_part) >= 2:
-                    company_info = company_info.replace(hr_name_part, "", 1)
-                company_info = re.sub(r"\d{1,2}:\d{2}|\[.*?\]|送达|已读|未读", "", company_info)
-                m = re.search(r"[一-龥]{4,12}", company_info)
-                if m:
-                    company = m.group()
-                    try:
-                        get_db().execute("UPDATE conversations SET hr_company=? WHERE id=?", (company, conv_id))
-                        get_db().commit()
-                        matched_conv["hr_company"] = company
-                        print(f"  [监控] 提取公司名: {company}")
-                    except Exception:
-                        pass
-
-            if matched_conv.get("status") != "active":
-                continue
-            if not matched_conv.get("auto_reply_enabled"):
-                continue
-
-            # 读取消息：打开会话从 DOM 提取
-            hr_name_to_open = matched_conv["hr_name"]
-            opened = await self.open_conversation_by_name(hr_name_to_open)
-            if not opened and len(hr_name_to_open) > 4:
-                short = re.match(r"^[一-鿿]{2,3}", hr_name_to_open)
-                if short:
-                    opened = await self.open_conversation_by_name(short.group(0))
-            if not opened:
-                print(f"  [监控] 无法打开会话: {hr_name_to_open}")
-                continue
-            await async_pause(1, 2)
-            msgs = await self.read_visible_messages()
-            print(f"  [监控] 会话 {matched_conv.get('hr_name')}: 读到 {len(msgs)} 条消息")
-
-            new_count = 0
-            clean_msgs = []
-            seen_keys = set()
-            for msg in msgs:
-                sender = msg.get("sender", "hr")
-                content = (msg.get("content") or "").strip()
-                if not content:
-                    continue
-                key = (sender, content[:80])
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                clean_msgs.append({"sender": sender, "content": content, "status": msg.get("status", "")})
-
-            if clean_msgs:
-                replace_conversation_messages(conv_id, clean_msgs)
-                last_msg = clean_msgs[-1]
-                update_conversation_last_message(conv_id, last_msg["content"], last_msg["sender"], 0)
-
-                # 从 HR 消息里提取微信号
-                if not matched_conv.get("hr_wechat"):
-                    for m in clean_msgs:
-                        if m["sender"] == "hr":
-                            patterns = [
-                                r"(?:wxid|WXID)[_\-]?\s*[:：]?\s*([a-zA-Z0-9_-]{6,30})",
-                                r"(?:微信|VX|vx|wechat|WeChat)[号：:]*\s*[:：]?\s*([a-zA-Z0-9_-]{4,30})",
-                                r"(?:加我|加V|找V|加个V)\s*[:：]?\s*([a-zA-Z0-9_-]{4,30})",
-                                r"微信号\s+([a-zA-Z0-9_-]{4,30})",
-                            ]
-                            for pat in patterns:
-                                match = re.search(pat, m["content"])
-                                if match:
-                                    wx_id = match.group(1).strip()
-                                    if wx_id and len(wx_id) >= 5:
-                                        update_conversation_wechat(conv_id, wx_id)
-                                        matched_conv["hr_wechat"] = wx_id
-                                        result["wechat_exchanged"] = True
-                                        print(f"  [监控] 提取HR微信: {wx_id}")
-                                        break
-
-            # 检测需要回复的 HR 消息
-            def _is_system_notification(content):
-                content = content.strip()
-                if len(content) > 80:
-                    return False
-                patterns = (
-                    "你与该职位竞争者PK情况", "竞争力分析", "BOSS安全提示",
-                    "系统消息", "沟通分析", "今日推荐", "该Boss已查看了你的简历",
-                )
-                return any(content.startswith(p) for p in patterns)
-
-            unreplied_hr_msg = None
-            for i in range(len(clean_msgs) - 1, -1, -1):
-                m = clean_msgs[i]
-                if m["sender"] == "me":
-                    continue
-                if _is_system_notification(m["content"]):
-                    continue
-                has_reply_after = any(clean_msgs[j]["sender"] == "me" for j in range(i + 1, len(clean_msgs)))
-                if not has_reply_after:
-                    unreplied_hr_msg = m["content"]
-                    print(f"  [监控] 待回复HR消息: {m['content'][:60]}...")
-                break
-
-            if unreplied_hr_msg:
-                result["new_messages"] += 1
-
-            # 自动回复
-            auto_reply_enabled = get_setting("auto_reply_enabled", "false") == "true"
-            if unreplied_hr_msg and auto_reply_enabled:
-                today_replies = get_today_auto_reply_count()
-                if today_replies >= MAX_AUTO_REPLY_PER_DAY:
-                    continue
-
-                # 48小时内已回复过的会话不再重复回复（防止骚扰）
-                # 但如果有新的未读HR消息，仍然回复
-                try:
-                    from datetime import datetime, timedelta
-                    # 检查最近一条HR消息的时间
-                    recent_hr = get_db().execute(
-                        "SELECT created_at FROM messages WHERE conversation_id=? AND sender='hr' ORDER BY created_at DESC LIMIT 1",
-                        (conv_id,)
-                    ).fetchone()
-                    recent_me = get_db().execute(
-                        "SELECT created_at FROM messages WHERE conversation_id=? AND sender='me' ORDER BY created_at DESC LIMIT 1",
-                        (conv_id,)
-                    ).fetchone()
-                    if recent_hr and recent_me and recent_hr["created_at"] and recent_me["created_at"]:
-                        hr_time = datetime.fromisoformat(recent_hr["created_at"].replace(" ", "T").split("+")[0].split(".")[0])
-                        me_time = datetime.fromisoformat(recent_me["created_at"].replace(" ", "T").split("+")[0].split(".")[0])
-                        # 只有当最近的HR消息早于我的回复，且间隔<48小时时才跳过
-                        # （即没有新的HR消息，我之前已经回复过了）
-                        if hr_time <= me_time and datetime.now() - me_time < timedelta(hours=48):
-                            print(f"  [监控] 跳过 {matched_conv.get('hr_name')}: 48小时内已回复过且无新消息")
-                            continue
-                except Exception:
-                    pass
-
-                try:
-                    from .replier import generate_reply
-
-                    job_title = matched_conv.get("job_title", "")
-                    job_company = matched_conv.get("hr_company", "")
-                    job_desc = ""
-                    app_id = matched_conv.get("application_id")
-                    if app_id:
-                        app = get_application(app_id)
-                        if app:
-                            job_desc = app.get("description") or ""
-                            job_title = job_title or app.get("job_title", "")
-                            job_company = job_company or app.get("company", "")
-
-                    job_info = {
-                        "title": job_title,
-                        "company": job_company,
-                        "description": job_desc,
-                    }
-                    style = get_setting("ai_reply_style", "professional")
-                    resume = _get_resume_summary()
-                    wechat = get_setting("wechat_id", "")
-
-                    reply, interest, emotion, dialogue_stage = generate_reply(conv_id, unreplied_hr_msg, job_info, style, resume, wechat)
-                    if reply:
-                        # 先执行发送操作（简历/微信/电话）
-                        msg_lower = unreplied_hr_msg.lower()
-
-                        # 发简历 — 精确匹配"发简历""看看简历"等请求，排除"简历很重要"等讨论
-                        if re.search(r'(发|看|传|投|给|send).{0,4}(简历|cv|resume)|(简历|cv|resume).{0,4}(发|看|传|投|给|send)', msg_lower, re.IGNORECASE):
-                            if not matched_conv.get("resume_sent"):
-                                print(f"  [监控] HR要简历，正在发送...")
-                                if await self.send_resume():
-                                    mark_resume_sent(conv_id)
-                                    await async_pause(1, 2)
-
-                        # 换微信 — 精确匹配短语，排除误匹配
-                        wechat_patterns = (
-                            r'加.{0,2}微信', r'微信.{0,2}聊', r'加.{0,2}vx',
-                            r'加.{0,2}v$', r'微信号', r'换.{0,2}微信',
-                        )
-                        if any(re.search(p, msg_lower) for p in wechat_patterns):
-                            if not matched_conv.get("hr_wechat"):
-                                print(f"  [监控] HR要微信，正在发送...")
-                                await self.send_wechat(hr_name_to_open)
-                                await async_pause(1, 2)
-
-                        # 换电话 — 精确匹配"给电话""手机号多少"等请求，排除"电话面试"等
-                        if re.search(r'(给|留|交换|告诉|发|send).{0,4}(电话|手机)|(电话|手机).{0,2}(多少|号码|发|给|交换)', msg_lower):
-                            if not matched_conv.get("phone_shared"):
-                                print(f"  [监控] HR要电话，正在发送...")
-                                if await self.send_phone(hr_name_to_open):
-                                    mark_phone_shared(conv_id)
-                                    await async_pause(1, 2)
-
-                        # 发送AI回复
-                        print(f"  [监控] AI回复: {reply[:60]}...")
-                        if await self.send_message(reply):
-                            add_message(conv_id, "me", reply, ai_generated=True)
-                            update_conversation_last_message(conv_id, reply, "me", 0)
-                            increment_daily_stat("auto_replies_sent")
-                            result["replies_sent"] += 1
-                            if interest or emotion or dialogue_stage:
-                                update_conversation_interest(conv_id, interest, emotion, dialogue_stage)
-                                parts = []
-                                if interest:
-                                    parts.append(f"兴趣:{interest}")
-                                if emotion:
-                                    parts.append(f"情感:{emotion}")
-                                if dialogue_stage:
-                                    parts.append(f"阶段:{dialogue_stage}")
-                                print(f"  [监控] HR评估: {', '.join(parts)}")
-                            print(f"  [监控] 回复已发送")
-                        else:
-                            print(f"  [监控] 回复发送失败!")
-                        await asyncio.sleep(random.uniform(5, 15))
-                except Exception as e:
-                    print(f"  [!] AI回复生成失败: {e}")
-            elif unreplied_hr_msg and not auto_reply_enabled:
-                print(f"  [监控] 自动回复已关闭，跳过")
-
-            # 下一个会话前确保输入框已清空
-            try:
-                input_el = self.page.locator("#chat-input").first
-                text_content = (await input_el.inner_text()).strip()
-                if text_content:
-                    print(f"  [监控] 输入框残留文字「{text_content[:30]}...」，正在清空")
-                    await input_el.click()
-                    await self.page.keyboard.press("Control+a")
-                    await self.page.keyboard.press("Backspace")
-                    await asyncio.sleep(random.uniform(0.3, 0.5))
-            except Exception:
-                pass
-            # 重新切「未读」Tab
-            for sel in ['span.label-name:has-text("未读")', '.label-name:has-text("未读")']:
-                try:
-                    tab = self.page.locator(sel).first
-                    if await tab.is_visible():
-                        await tab.click()
-                        await asyncio.sleep(random.uniform(0.5, 1))
-                        break
-                except Exception:
-                    pass
-            await asyncio.sleep(random.uniform(0.5, 1))
-
-        print(f"  [监控] 本轮完成: 消息 {result['new_messages']}, 回复 {result['replies_sent']}")
-        return result
+        from .chat_sync import run_cycle
+        return await run_cycle(self)
